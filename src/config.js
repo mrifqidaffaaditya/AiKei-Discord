@@ -115,6 +115,7 @@ export function loadConfig(rootDir = process.cwd()) {
       clientId: process.env.DISCORD_CLIENT_ID || '',
       guildId: process.env.DISCORD_GUILD_ID || '',
       transcriptChannelId: process.env.TRANSCRIPT_CHANNEL_ID || '',
+      commandPrefix: (process.env.COMMAND_PREFIX || fileConfig.commandPrefix || 'ak').trim().toLowerCase(),
     },
     rotationStrategy: fileConfig.rotationStrategy || DEFAULT_CONFIG.rotationStrategy,
     cooldownSeconds: Number(fileConfig.cooldownSeconds ?? DEFAULT_CONFIG.cooldownSeconds),

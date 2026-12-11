@@ -33,17 +33,20 @@ Bot asisten suara Discord ringan berbasis **Node.js** dan **Gemini Live API (Web
    npm start
    ```
 
-## Daftar Slash Commands
+## Daftar Perintah (Slash & Prefix `ak`)
 
-| Perintah | Deskripsi |
-|---|---|
-| `/join` | Bergabung ke Voice Channel dan membuka sesi Gemini Live |
-| `/leave` | Menutup sesi WebSocket, membersihkan buffer, dan keluar dari Voice Channel |
-| `/reset` | Mereset konteks percakapan saat ini tanpa keluar dari Voice Channel |
-| `/status` | Menampilkan API key aktif (4 karakter terakhir), status pool, model, dan durasi sesi |
-| `/reload` | Hot-reload `.env` dan `config.json` tanpa mematikan bot |
-| `/persona` | Mengganti persona asisten (`Asisten Santai`, `Penerjemah Inggris-Indo`, `Moderator Game`, `Custom`) |
-| `/mode` | Mengatur mode aktivasi (`open` atau `mention` / wake-word) |
+Bot mendukung **Slash Commands** (`/`) dan **Prefix Commands** (`ak <perintah>`, dapat diubah via `COMMAND_PREFIX` di `.env`):
+
+| Slash Command | Alternatif Prefix | Deskripsi |
+|---|---|---|
+| `/join` | `ak join` | Bergabung ke Voice Channel dan membuka sesi Gemini Live |
+| `/leave` | `ak leave` | Menutup sesi WebSocket, membersihkan buffer, dan keluar dari Voice Channel |
+| `/reset` | `ak reset` | Mereset konteks percakapan saat ini tanpa keluar dari Voice Channel |
+| `/status` | `ak status` | Menampilkan API key aktif (4 karakter terakhir), status pool, model, dan durasi sesi |
+| `/reload` | `ak reload` | Hot-reload `.env` dan `config.json` tanpa mematikan bot |
+| `/persona` | `ak persona <preset\|prompt>` | Mengganti persona asisten (`Asisten Santai`, `Penerjemah Inggris-Indo`, `Moderator Game`, `Custom`) |
+| `/mode` | `ak mode <open\|mention>` | Mengatur mode aktivasi (`open` atau `mention` / wake-word) |
+| — | `ak help` | Menampilkan daftar perintah |
 
 ## Pengujian
 

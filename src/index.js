@@ -3,7 +3,7 @@ import { loadConfig } from './config.js';
 import { KeyPoolManager } from './key-pool.js';
 import { GuildVoiceSession } from './voice-session.js';
 import { generateTextFallbackReply } from './gemini-text.js';
-import { buildCommands } from './commands.js';
+import { buildCommands, parsePrefixCommand } from './commands.js';
 
 let config = loadConfig();
 const keyPool = new KeyPoolManager(config.apiKeys, {
@@ -24,23 +24,297 @@ function formatDuration(totalSeconds) {
   return `${secs}d`;
 }
 
+async function registerSlashCommandsForGuild(rest, clientId, guildId, commands) {
+  try {
+    await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: commands });
+    console.log(`[Discord] Registered ${commands.length} guild slash commands (${guildId}).`);
+  } catch (err) {
+    console.warn(`[Discord] Failed to register slash commands for guild ${guildId}:`, err.message);
+  }
+}
+
 async function registerSlashCommands(client) {
   const { token, clientId, guildId } = config.discord;
   const effectiveClientId = clientId || client.user?.id;
   if (!token || !effectiveClientId) return;
 
+  const rest = new REST({ version: '10' }).setToken(token);
+  const commands = buildCommands();
+
+  if (guildId) {
+    await registerSlashCommandsForGuild(rest, effectiveClientId, guildId, commands);
+    return;
+  }
+
+  // Register per-guild so slash commands appear immediately in all joined servers
+  for (const [id] of client.guilds.cache) {
+    await registerSlashCommandsForGuild(rest, effectiveClientId, id, commands);
+  }
+
+  // Also register globally as fallback (may take up to 1 hour on Discord side)
   try {
-    const rest = new REST({ version: '10' }).setToken(token);
-    const commands = buildCommands();
-    if (guildId) {
-      await rest.put(Routes.applicationGuildCommands(effectiveClientId, guildId), { body: commands });
-      console.log(`[Discord] Registered ${commands.length} guild slash commands (${guildId}).`);
-    } else {
-      await rest.put(Routes.applicationCommands(effectiveClientId), { body: commands });
-      console.log(`[Discord] Registered ${commands.length} global slash commands.`);
-    }
+    await rest.put(Routes.applicationCommands(effectiveClientId), { body: commands });
+    console.log(`[Discord] Registered ${commands.length} global slash commands.`);
   } catch (err) {
-    console.warn('[Discord] Failed to auto-register slash commands:', err.message);
+    console.warn('[Discord] Failed to register global slash commands:', err.message);
+  }
+}
+
+/**
+ * Resolve persona preset name from slash command or prefix command argument.
+ */
+function resolvePersonaArgs(rawInput) {
+  const input = (rawInput || '').trim();
+  if (!input) return { error: 'Masukkan nama preset (`Asisten Santai`, `Penerjemah Inggris-Indo`, `Moderator Game`) atau `Custom <prompt>`.' };
+
+  const presets = Object.keys(config.personas || {});
+  const lower = input.toLowerCase();
+
+  // Exact or partial preset match
+  const matchedPreset = presets.find((p) => p.toLowerCase() === lower || p.toLowerCase().includes(lower));
+  if (matchedPreset) {
+    return { preset: matchedPreset, prompt: config.personas[matchedPreset] };
+  }
+
+  // Explicit "custom <prompt>"
+  if (lower.startsWith('custom ')) {
+    const customPrompt = input.slice(7).trim();
+    if (!customPrompt) return { error: 'Masukkan prompt setelah `custom`.' };
+    return { preset: 'Custom', prompt: customPrompt };
+  }
+
+  // Treat arbitrary text as a custom prompt
+  return { preset: 'Custom', prompt: input };
+}
+
+/**
+ * Unified command handler for both Slash Commands and Prefix Commands (`ak <cmd>`).
+ */
+async function executeCommand(ctx, commandName, params = {}) {
+  const { guild, member, channel } = ctx;
+  const guildId = guild.id;
+
+  switch (commandName) {
+    case 'help': {
+      const p = config.discord.commandPrefix || 'ak';
+      await ctx.reply({
+        content: [
+          `**Perintah AiKei Voice Assistant** (Slash \`/\` atau Prefix \`${p}\`):`,
+          `• \`/${'join'}\` / \`${p} join\` — Gabung Voice Channel & mulai sesi Gemini Live`,
+          `• \`/${'leave'}\` / \`${p} leave\` — Keluar dari Voice Channel`,
+          `• \`/${'reset'}\` / \`${p} reset\` — Reset konteks percakapan`,
+          `• \`/${'status'}\` / \`${p} status\` — Cek API key aktif, kuota pool, model & durasi`,
+          `• \`/${'reload'}\` / \`${p} reload\` — Muat ulang \`.env\` & \`config.json\``,
+          `• \`/${'persona'}\` / \`${p} persona <preset|custom prompt>\` — Ganti gaya bicara`,
+          `• \`/${'mode'}\` / \`${p} mode <open|mention>\` — Ganti mode aktivasi suara`,
+        ].join('\n'),
+      });
+      return;
+    }
+
+    case 'join': {
+      if (keyPool.size === 0) {
+        await ctx.reply({
+          content: '❌ Belum ada Gemini API key yang dikonfigurasi di `.env` atau `config.json`.',
+          ephemeral: true,
+        });
+        return;
+      }
+
+      const voiceChannel = member.voice?.channel;
+      if (!voiceChannel) {
+        await ctx.reply({
+          content: '❌ Kamu harus berada di Voice Channel terlebih dahulu.',
+          ephemeral: true,
+        });
+        return;
+      }
+
+      const existing = activeSessions.get(guildId);
+      if (existing) {
+        existing.destroy('Rejoining via join command');
+      }
+
+      await ctx.defer();
+
+      const session = new GuildVoiceSession({
+        guild,
+        voiceChannel,
+        textChannel: channel,
+        keyPool,
+        config,
+        onCleanup: (id) => activeSessions.delete(id),
+      });
+
+      const savedPersona = guildPersonas.get(guildId);
+      if (savedPersona) {
+        session.gemini.personaName = savedPersona.name;
+        session.gemini.personaPrompt = savedPersona.prompt;
+      }
+
+      activeSessions.set(guildId, session);
+      await session.start();
+
+      const activeKey = session.gemini.activeKey;
+      const keyInfo = activeKey ? `${activeKey.label} (${activeKey.masked})` : 'Menunggu pool...';
+      await ctx.editReply(
+        `🎙️ Bergabung ke **${voiceChannel.name}**!\n• Model: \`${session.gemini.activeModel || config.models.primaryLive}\`\n• API Key: \`${keyInfo}\`\n• Mode: \`${session.gemini.activationMode}\``
+      );
+      return;
+    }
+
+    case 'leave': {
+      const session = activeSessions.get(guildId);
+      if (!session) {
+        await ctx.reply({ content: 'Bot sedang tidak berada di Voice Channel.', ephemeral: true });
+        return;
+      }
+      session.destroy('leave command');
+      await ctx.reply('👋 Sesi Gemini Live ditutup dan bot keluar dari Voice Channel.');
+      return;
+    }
+
+    case 'reset': {
+      const session = activeSessions.get(guildId);
+      if (!session) {
+        await ctx.reply({ content: 'Bot sedang tidak berada di Voice Channel.', ephemeral: true });
+        return;
+      }
+      await ctx.defer();
+      await session.gemini.resetContext();
+      await ctx.editReply('🔄 Konteks percakapan di-reset. Sesi Gemini Live baru telah dimulai!');
+      return;
+    }
+
+    case 'status': {
+      const session = activeSessions.get(guildId);
+      const statusInfo = session?.getStatus();
+      const activeModel = statusInfo?.activeModel || config.models.primaryLive;
+      const poolSnapshot = keyPool.getStatusSnapshot(activeModel);
+
+      const embed = new EmbedBuilder()
+        .setTitle('📊 Status Gemini Live Voice Assistant')
+        .setColor(session ? 0x2ecc71 : 0x95a5a6)
+        .addFields(
+          {
+            name: 'Sesi Voice',
+            value: session
+              ? `🟢 Aktif di **${statusInfo.channelName}** (${formatDuration(statusInfo.durationSec)})`
+              : '⚪ Tidak aktif',
+            inline: false,
+          },
+          {
+            name: 'Model & Key Aktif',
+            value: session
+              ? `• Model: \`${activeModel}\`${statusInfo.isFallbackModel ? ' (Fallback)' : ''}\n• Key: #${(statusInfo.activeKey?.index ?? 0) + 1} **${statusInfo.activeKey?.label || '-'}** (\`${statusInfo.activeKey?.masked || '****'}\`)`
+              : `• Primary: \`${config.models.primaryLive}\`\n• Fallback: \`${config.models.fallbackLive}\``,
+            inline: true,
+          },
+          {
+            name: 'Persona & Mode',
+            value: `• Persona: \`${statusInfo?.personaName || guildPersonas.get(guildId)?.name || 'Asisten Santai'}\`\n• Mode: \`${statusInfo?.activationMode || config.voiceSettings.activationMode}\``,
+            inline: true,
+          }
+        );
+
+      const keyLines =
+        poolSnapshot.length > 0
+          ? poolSnapshot.map((k) => {
+              const icon = k.status === 'READY' ? '🟢' : k.status === 'COOLDOWN' ? '🟡' : '🔴';
+              const extra = k.status === 'COOLDOWN' ? ` (${k.cooldownRemainingSec}s)` : '';
+              return `${icon} **#${k.number} ${k.label}** (\`${k.masked}\`) — \`${k.status}${extra}\` | Uses: ${k.totalUses}`;
+            })
+          : ['Tidak ada API key di pool.'];
+
+      embed.addFields({
+        name: `API Key Pool (${poolSnapshot.length})`,
+        value: keyLines.join('\n'),
+        inline: false,
+      });
+
+      await ctx.reply({ embeds: [embed] });
+      return;
+    }
+
+    case 'reload': {
+      config = loadConfig();
+      keyPool.reload(config.apiKeys, config.cooldownSeconds);
+      for (const [, session] of activeSessions) {
+        session.applyConfig(config);
+      }
+      await ctx.reply(
+        `♻️ Konfigurasi dimuat ulang! Total API Key aktif di pool: **${keyPool.size}**.`
+      );
+      return;
+    }
+
+    case 'persona': {
+      let preset = params.preset;
+      let prompt = params.customPrompt;
+
+      if (params.rawInput !== undefined) {
+        const resolved = resolvePersonaArgs(params.rawInput);
+        if (resolved.error) {
+          await ctx.reply({ content: `❌ ${resolved.error}`, ephemeral: true });
+          return;
+        }
+        preset = resolved.preset;
+        prompt = resolved.prompt;
+      } else if (preset === 'Custom') {
+        if (!prompt?.trim()) {
+          await ctx.reply({
+            content: '❌ Masukkan `custom_prompt` jika memilih preset `Custom`.',
+            ephemeral: true,
+          });
+          return;
+        }
+        prompt = prompt.trim();
+      } else {
+        prompt = config.personas?.[preset] || config.defaultPersona;
+      }
+
+      guildPersonas.set(guildId, { name: preset, prompt });
+      const session = activeSessions.get(guildId);
+      if (session) {
+        await ctx.defer();
+        await session.gemini.setPersona(preset, prompt);
+        await ctx.editReply(`🎭 Persona diganti ke **${preset}** dan sesi diperbarui.`);
+      } else {
+        await ctx.reply(`🎭 Persona default server disetel ke **${preset}**.`);
+      }
+      return;
+    }
+
+    case 'mode': {
+      const mode = (params.mode || '').toLowerCase();
+      if (mode !== 'open' && mode !== 'mention') {
+        await ctx.reply({
+          content: '❌ Mode harus `open` atau `mention`. Contoh: `ak mode open` atau `ak mode mention`.',
+          ephemeral: true,
+        });
+        return;
+      }
+      config.voiceSettings.activationMode = mode;
+      const session = activeSessions.get(guildId);
+      if (session) {
+        await ctx.defer();
+        await session.gemini.setActivationMode(mode);
+        await ctx.editReply(
+          `🎚️ Mode aktivasi diubah ke **${mode === 'open' ? 'Open VAD' : 'Wake-Word / Mention'}**.`
+        );
+      } else {
+        await ctx.reply(
+          `🎚️ Mode aktivasi disetel ke **${mode === 'open' ? 'Open VAD' : 'Wake-Word / Mention'}**.`
+        );
+      }
+      return;
+    }
+
+    default:
+      await ctx.reply({
+        content: `Perintah tidak dikenali. Ketik \`${config.discord.commandPrefix || 'ak'} help\` untuk daftar perintah.`,
+        ephemeral: true,
+      });
   }
 }
 
@@ -54,8 +328,18 @@ const client = new Client({
 });
 
 client.once(Events.ClientReady, async (readyClient) => {
-  console.log(`[Discord] Logged in as ${readyClient.user.tag} | API Keys in pool: ${keyPool.size}`);
+  console.log(
+    `[Discord] Logged in as ${readyClient.user.tag} | API Keys: ${keyPool.size} | Prefix: "${config.discord.commandPrefix}"`
+  );
   await registerSlashCommands(readyClient);
+});
+
+client.on(Events.GuildCreate, async (guild) => {
+  const { token, clientId } = config.discord;
+  const effectiveClientId = clientId || client.user?.id;
+  if (!token || !effectiveClientId) return;
+  const rest = new REST({ version: '10' }).setToken(token);
+  await registerSlashCommandsForGuild(rest, effectiveClientId, guild.id, buildCommands());
 });
 
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
@@ -69,9 +353,48 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
 
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.guild) return;
-  if (!message.mentions.has(client.user)) return;
 
-  // FR-6: Text Chat Fallback only when bot is NOT in a voice channel in this guild
+  // 1. Check alternative prefix command (e.g., "ak join", "ak leave", "ak status")
+  const prefix = config.discord.commandPrefix || 'ak';
+  const parsed = parsePrefixCommand(message.content, prefix);
+  if (parsed) {
+    let statusMessage = null;
+    const ctx = {
+      guild: message.guild,
+      member: message.member || (await message.guild.members.fetch(message.author.id)),
+      channel: message.channel,
+      reply: (payload) => {
+        const opts = typeof payload === 'string' ? { content: payload } : { ...payload };
+        delete opts.ephemeral;
+        return message.reply(opts);
+      },
+      defer: async () => {
+        await message.channel.sendTyping();
+      },
+      editReply: async (payload) => {
+        const opts = typeof payload === 'string' ? { content: payload } : payload;
+        if (statusMessage) {
+          return statusMessage.edit(opts);
+        }
+        statusMessage = await message.reply(opts);
+        return statusMessage;
+      },
+    };
+
+    try {
+      await executeCommand(ctx, parsed.command, {
+        rawInput: parsed.rawArgs,
+        mode: parsed.args[0],
+      });
+    } catch (err) {
+      console.error(`[Discord] Error handling prefix "${prefix} ${parsed.command}":`, err);
+      await message.reply(`⚠️ Terjadi kesalahan: ${err.message}`).catch(() => {});
+    }
+    return;
+  }
+
+  // 2. FR-6: Text Chat Fallback when bot is @mentioned while NOT in a voice channel
+  if (!message.mentions.has(client.user)) return;
   if (activeSessions.has(message.guild.id)) return;
 
   const cleanPrompt = message.content
@@ -79,7 +402,9 @@ client.on(Events.MessageCreate, async (message) => {
     .trim();
 
   if (!cleanPrompt) {
-    await message.reply('Halo! Gunakan `/join` di Voice Channel untuk ngobrol suara, atau mention aku dengan pertanyaan teks.');
+    await message.reply(
+      `Halo! Gunakan \`/join\` atau \`${prefix} join\` di Voice Channel untuk ngobrol suara, atau mention aku dengan pertanyaan teks.`
+    );
     return;
   }
 
@@ -97,202 +422,40 @@ client.on(Events.MessageCreate, async (message) => {
 
 client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
-  const guildId = interaction.guildId;
-  if (!guildId) {
+  if (!interaction.guild) {
     await interaction.reply({ content: 'Perintah ini hanya bisa digunakan di dalam server.', ephemeral: true });
     return;
   }
 
+  const member =
+    interaction.member && 'voice' in interaction.member
+      ? interaction.member
+      : await interaction.guild.members.fetch(interaction.user.id);
+
+  const ctx = {
+    guild: interaction.guild,
+    member,
+    channel: interaction.channel,
+    reply: (payload) => interaction.reply(payload),
+    defer: () => interaction.deferReply(),
+    editReply: (payload) => interaction.editReply(payload),
+  };
+
   try {
-    switch (interaction.commandName) {
-      case 'join': {
-        if (keyPool.size === 0) {
-          await interaction.reply({
-            content: '❌ Belum ada Gemini API key yang dikonfigurasi di `.env` atau `config.json`.',
-            ephemeral: true,
-          });
-          return;
-        }
-
-        const member = await interaction.guild.members.fetch(interaction.user.id);
-        const voiceChannel = member.voice?.channel;
-        if (!voiceChannel) {
-          await interaction.reply({
-            content: '❌ Kamu harus berada di Voice Channel terlebih dahulu.',
-            ephemeral: true,
-          });
-          return;
-        }
-
-        const existing = activeSessions.get(guildId);
-        if (existing) {
-          existing.destroy('Rejoining via /join');
-        }
-
-        await interaction.deferReply();
-
-        const session = new GuildVoiceSession({
-          guild: interaction.guild,
-          voiceChannel,
-          textChannel: interaction.channel,
-          keyPool,
-          config,
-          onCleanup: (id) => activeSessions.delete(id),
-        });
-
-        const savedPersona = guildPersonas.get(guildId);
-        if (savedPersona) {
-          session.gemini.personaName = savedPersona.name;
-          session.gemini.personaPrompt = savedPersona.prompt;
-        }
-
-        activeSessions.set(guildId, session);
-        await session.start();
-
-        const activeKey = session.gemini.activeKey;
-        const keyInfo = activeKey ? `${activeKey.label} (${activeKey.masked})` : 'Menunggu pool...';
-        await interaction.editReply(
-          `🎙️ Bergabung ke **${voiceChannel.name}**!\n• Model: \`${session.gemini.activeModel || config.models.primaryLive}\`\n• API Key: \`${keyInfo}\`\n• Mode: \`${session.gemini.activationMode}\``
-        );
-        break;
-      }
-
-      case 'leave': {
-        const session = activeSessions.get(guildId);
-        if (!session) {
-          await interaction.reply({ content: 'Bot sedang tidak berada di Voice Channel.', ephemeral: true });
-          return;
-        }
-        session.destroy('/leave command');
-        await interaction.reply('👋 Sesi Gemini Live ditutup dan bot keluar dari Voice Channel.');
-        break;
-      }
-
-      case 'reset': {
-        const session = activeSessions.get(guildId);
-        if (!session) {
-          await interaction.reply({ content: 'Bot sedang tidak berada di Voice Channel.', ephemeral: true });
-          return;
-        }
-        await interaction.deferReply();
-        await session.gemini.resetContext();
-        await interaction.editReply('🔄 Konteks percakapan di-reset. Sesi Gemini Live baru telah dimulai!');
-        break;
-      }
-
-      case 'status': {
-        const session = activeSessions.get(guildId);
-        const statusInfo = session?.getStatus();
-        const activeModel = statusInfo?.activeModel || config.models.primaryLive;
-        const poolSnapshot = keyPool.getStatusSnapshot(activeModel);
-
-        const embed = new EmbedBuilder()
-          .setTitle('📊 Status Gemini Live Voice Assistant')
-          .setColor(session ? 0x2ecc71 : 0x95a5a6)
-          .addFields(
-            {
-              name: 'Sesi Voice',
-              value: session
-                ? `🟢 Aktif di **${statusInfo.channelName}** (${formatDuration(statusInfo.durationSec)})`
-                : '⚪ Tidak aktif',
-              inline: false,
-            },
-            {
-              name: 'Model & Key Aktif',
-              value: session
-                ? `• Model: \`${activeModel}\`${statusInfo.isFallbackModel ? ' (Fallback)' : ''}\n• Key: #${(statusInfo.activeKey?.index ?? 0) + 1} **${statusInfo.activeKey?.label || '-'}** (\`${statusInfo.activeKey?.masked || '****'}\`)`
-                : `• Primary: \`${config.models.primaryLive}\`\n• Fallback: \`${config.models.fallbackLive}\``,
-              inline: true,
-            },
-            {
-              name: 'Persona & Mode',
-              value: `• Persona: \`${statusInfo?.personaName || guildPersonas.get(guildId)?.name || 'Asisten Santai'}\`\n• Mode: \`${statusInfo?.activationMode || config.voiceSettings.activationMode}\``,
-              inline: true,
-            }
-          );
-
-        const keyLines =
-          poolSnapshot.length > 0
-            ? poolSnapshot.map((k) => {
-                const icon = k.status === 'READY' ? '🟢' : k.status === 'COOLDOWN' ? '🟡' : '🔴';
-                const extra = k.status === 'COOLDOWN' ? ` (${k.cooldownRemainingSec}s)` : '';
-                return `${icon} **#${k.number} ${k.label}** (\`${k.masked}\`) — \`${k.status}${extra}\` | Uses: ${k.totalUses}`;
-              })
-            : ['Tidak ada API key di pool.'];
-
-        embed.addFields({
-          name: `API Key Pool (${poolSnapshot.length})`,
-          value: keyLines.join('\n'),
-          inline: false,
-        });
-
-        await interaction.reply({ embeds: [embed] });
-        break;
-      }
-
-      case 'reload': {
-        config = loadConfig();
-        keyPool.reload(config.apiKeys, config.cooldownSeconds);
-        for (const [, session] of activeSessions) {
-          session.applyConfig(config);
-        }
-        await interaction.reply(
-          `♻️ Konfigurasi dimuat ulang! Total API Key aktif di pool: **${keyPool.size}**.`
-        );
-        break;
-      }
-
-      case 'persona': {
-        const preset = interaction.options.getString('preset', true);
-        const customPrompt = interaction.options.getString('custom_prompt');
-
-        let prompt;
-        if (preset === 'Custom') {
-          if (!customPrompt?.trim()) {
-            await interaction.reply({
-              content: '❌ Masukkan `custom_prompt` jika memilih preset `Custom`.',
-              ephemeral: true,
-            });
-            return;
-          }
-          prompt = customPrompt.trim();
-        } else {
-          prompt = config.personas?.[preset] || config.defaultPersona;
-        }
-
-        guildPersonas.set(guildId, { name: preset, prompt });
-        const session = activeSessions.get(guildId);
-        if (session) {
-          await interaction.deferReply();
-          await session.gemini.setPersona(preset, prompt);
-          await interaction.editReply(`🎭 Persona diganti ke **${preset}** dan sesi diperbarui.`);
-        } else {
-          await interaction.reply(`🎭 Persona default server disetel ke **${preset}**.`);
-        }
-        break;
-      }
-
-      case 'mode': {
-        const mode = interaction.options.getString('aktivasi', true);
-        config.voiceSettings.activationMode = mode;
-        const session = activeSessions.get(guildId);
-        if (session) {
-          await interaction.deferReply();
-          await session.gemini.setActivationMode(mode);
-          await interaction.editReply(
-            `🎚️ Mode aktivasi diubah ke **${mode === 'open' ? 'Open VAD' : 'Wake-Word / Mention'}**.`
-          );
-        } else {
-          await interaction.reply(
-            `🎚️ Mode aktivasi disetel ke **${mode === 'open' ? 'Open VAD' : 'Wake-Word / Mention'}**.`
-          );
-        }
-        break;
-      }
-
-      default:
-        await interaction.reply({ content: 'Perintah tidak dikenali.', ephemeral: true });
-    }
+    await executeCommand(ctx, interaction.commandName, {
+      preset:
+        interaction.commandName === 'persona'
+          ? interaction.options.getString('preset', true)
+          : undefined,
+      customPrompt:
+        interaction.commandName === 'persona'
+          ? interaction.options.getString('custom_prompt')
+          : undefined,
+      mode:
+        interaction.commandName === 'mode'
+          ? interaction.options.getString('aktivasi', true)
+          : undefined,
+    });
   } catch (err) {
     console.error(`[Discord] Error handling /${interaction.commandName}:`, err);
     const msg = `⚠️ Terjadi kesalahan: ${err.message}`;

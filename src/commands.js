@@ -59,3 +59,24 @@ export function buildCommands() {
       ),
   ].map((cmd) => cmd.toJSON());
 }
+
+/**
+ * Parse alternative prefix text commands like `ak join`, `ak status`, `ak persona Custom ...`, `ak mode open`.
+ * @param {string} content
+ * @param {string} [prefix='ak']
+ * @returns {{ command: string, args: string[], rawArgs: string } | null}
+ */
+export function parsePrefixCommand(content, prefix = 'ak') {
+  const trimmed = (content || '').trim();
+  if (!trimmed) return null;
+
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = trimmed.match(new RegExp(`^${escaped}(?:\\s+([a-zA-Z0-9_-]+)(?:\\s+([\\s\\S]+))?)?$`, 'i'));
+  if (!match) return null;
+
+  const command = (match[1] || 'help').toLowerCase();
+  const rawArgs = (match[2] || '').trim();
+  const args = rawArgs ? rawArgs.split(/\s+/) : [];
+  return { command, args, rawArgs };
+}
+
