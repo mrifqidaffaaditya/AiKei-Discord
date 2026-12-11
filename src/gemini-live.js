@@ -32,6 +32,7 @@ export class GeminiLiveManager extends EventEmitter {
     this.active = false;
     this.connecting = false;
     this.ready = false;
+    this.hasGreeted = false;
     this.reconnecting = false;
     this.startedAt = null;
     this.backoffAttempt = 0;
@@ -174,6 +175,10 @@ export class GeminiLiveManager extends EventEmitter {
     if (msg.setupComplete) {
       this.ready = true;
       logInfo('GeminiLive', 'Session setupComplete received (ready for audio).');
+      if (!this.hasGreeted && !this.resumptionHandle) {
+        this.hasGreeted = true;
+        this.sendGreeting();
+      }
     }
 
     if (msg.sessionResumptionUpdate?.newHandle) {
@@ -321,6 +326,31 @@ export class GeminiLiveManager extends EventEmitter {
   }
 
   /**
+   * Send an initial greeting prompt when the bot first joins a Voice Channel.
+   */
+  sendGreeting() {
+    if (!this.active || !this.session || !this.ready) return;
+    try {
+      this.session.sendClientContent({
+        turns: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: 'Kamu baru saja bergabung ke voice channel Discord. Sapa anggota yang ada dengan ramah, santai, dan singkat sesuai personamu.',
+              },
+            ],
+          },
+        ],
+        turnComplete: true,
+      });
+      logInfo('GeminiLive', 'Sent initial join greeting prompt.');
+    } catch (err) {
+      logWarn('GeminiLive', `Failed to send greeting prompt: ${err.message}`);
+    }
+  }
+
+  /**
    * Send 16kHz Mono PCM audio chunk to Gemini Live API.
    * @param {Buffer} pcm16kMono
    */
@@ -393,6 +423,7 @@ export class GeminiLiveManager extends EventEmitter {
     this.active = false;
     this.connecting = false;
     this.ready = false;
+    this.hasGreeted = false;
     this.reconnecting = false;
     this.clearReconnectTimer();
     this.closeUnderlyingSession();
