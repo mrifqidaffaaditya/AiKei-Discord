@@ -4,6 +4,7 @@ import { KeyPoolManager } from './key-pool.js';
 import { GuildVoiceSession } from './voice-session.js';
 import { generateTextFallbackReply } from './gemini-text.js';
 import { buildCommands, parsePrefixCommand } from './commands.js';
+import { logError, logInfo, logWarn } from './logger.js';
 
 let config = loadConfig();
 const keyPool = new KeyPoolManager(config.apiKeys, {
@@ -27,9 +28,9 @@ function formatDuration(totalSeconds) {
 async function registerSlashCommandsForGuild(rest, clientId, guildId, commands) {
   try {
     await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: commands });
-    console.log(`[Discord] Registered ${commands.length} guild slash commands (${guildId}).`);
+    logInfo('Discord', `Registered ${commands.length} guild slash commands (${guildId}).`);
   } catch (err) {
-    console.warn(`[Discord] Failed to register slash commands for guild ${guildId}:`, err.message);
+    logWarn('Discord', `Failed to register slash commands for guild ${guildId}: ${err.message}`);
   }
 }
 
@@ -91,8 +92,12 @@ function resolvePersonaArgs(rawInput) {
  * Unified command handler for both Slash Commands and Prefix Commands (`ak <cmd>`).
  */
 async function executeCommand(ctx, commandName, params = {}) {
-  const { guild, member, channel } = ctx;
+  const { guild, member, channel, source = 'command' } = ctx;
   const guildId = guild.id;
+  logInfo(
+    'Command',
+    `[${source}] user=${member.user?.tag || member.id} guild=${guild.name}(${guildId}) cmd="${commandName}"`
+  );
 
   switch (commandName) {
     case 'help': {
@@ -328,8 +333,9 @@ const client = new Client({
 });
 
 client.once(Events.ClientReady, async (readyClient) => {
-  console.log(
-    `[Discord] Logged in as ${readyClient.user.tag} | API Keys: ${keyPool.size} | Prefix: "${config.discord.commandPrefix}"`
+  logInfo(
+    'Discord',
+    `Logged in as ${readyClient.user.tag} | Guilds: ${readyClient.guilds.cache.size} | API Keys: ${keyPool.size} | Prefix: "${config.discord.commandPrefix}"`
   );
   await registerSlashCommands(readyClient);
 });
@@ -347,6 +353,13 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   if (!guildId) return;
   const session = activeSessions.get(guildId);
   if (session) {
+    const userTag = newState.member?.user?.tag || oldState.member?.user?.tag || newState.id;
+    if (oldState.channelId !== newState.channelId) {
+      logInfo(
+        `VoiceState:${guildId}`,
+        `${userTag}: ${oldState.channel?.name || 'none'} -> ${newState.channel?.name || 'none'}`
+      );
+    }
     session.checkEmptyChannel();
   }
 });
@@ -360,6 +373,7 @@ client.on(Events.MessageCreate, async (message) => {
   if (parsed) {
     let statusMessage = null;
     const ctx = {
+      source: `prefix:${prefix}`,
       guild: message.guild,
       member: message.member || (await message.guild.members.fetch(message.author.id)),
       channel: message.channel,
@@ -409,13 +423,16 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   try {
+    logInfo('TextFallback', `Mention from ${message.author.tag} in #${message.channel.name}: "${cleanPrompt}"`);
     await message.channel.sendTyping();
     const persona = guildPersonas.get(message.guild.id)?.prompt || config.defaultPersona;
     const result = await generateTextFallbackReply(keyPool, config, cleanPrompt, persona);
+    logInfo('TextFallback', `Reply sent via ${result.keyLabel}(${result.keyMasked}) model=${result.model}`);
     const replyText =
       result.text.length > 1950 ? `${result.text.slice(0, 1947)}...` : result.text;
     await message.reply(replyText);
   } catch (err) {
+    logError('TextFallback', 'Failed to generate text reply:', err.message);
     await message.reply(`⚠️ Gagal memproses pesan: ${err.message}`);
   }
 });
@@ -433,6 +450,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       : await interaction.guild.members.fetch(interaction.user.id);
 
   const ctx = {
+    source: 'slash',
     guild: interaction.guild,
     member,
     channel: interaction.channel,

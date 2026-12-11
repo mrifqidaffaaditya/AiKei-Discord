@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { GoogleGenAI, Modality } from '@google/genai';
+import { logError, logInfo, logWarn } from './logger.js';
 
 /**
  * Manages a resilient Gemini Live API WebSocket session with:
@@ -89,6 +90,11 @@ export class GeminiLiveManager extends EventEmitter {
     this.activeModel = model;
     this.isFallbackModel = isFallbackModel;
 
+    logInfo(
+      'GeminiLive',
+      `Connecting: key=${keyEntry.label}(${keyEntry.masked}) model=${model} fallback=${isFallbackModel} resumed=${Boolean(this.resumptionHandle)}`
+    );
+
     // Close previous session if still open
     this.closeUnderlyingSession();
 
@@ -164,13 +170,18 @@ export class GeminiLiveManager extends EventEmitter {
   handleServerMessage(msg) {
     if (!msg) return;
 
+    if (msg.setupComplete) {
+      logInfo('GeminiLive', 'Session setupComplete received (ready for audio).');
+    }
+
     if (msg.sessionResumptionUpdate?.newHandle) {
       this.resumptionHandle = msg.sessionResumptionUpdate.newHandle;
+      logInfo('GeminiLive', 'Session resumption handle updated.');
     }
 
     if (msg.goAway) {
       // Server notified imminent session limit; seamlessly reconnect with resumption handle
-      console.log('[GeminiLive] Received goAway, initiating seamless session resumption...');
+      logWarn('GeminiLive', `Received goAway (${JSON.stringify(msg.goAway)}), initiating seamless resumption...`);
       this.triggerImmediateFailover('goAway');
       return;
     }
@@ -179,6 +190,7 @@ export class GeminiLiveManager extends EventEmitter {
     if (!sc) return;
 
     if (sc.interrupted) {
+      logInfo('GeminiLive', 'Server signaled interrupted (barge-in).');
       this._outputTranscriptBuf = '';
       this.emit('interrupted');
     }
@@ -222,7 +234,7 @@ export class GeminiLiveManager extends EventEmitter {
     if (!this.active) return;
 
     const reason = err?.message || err?.reason || String(err || 'Unknown Live error');
-    console.warn(`[GeminiLive] Failure (${source}) on ${this.activeKey?.label} ${this.activeKey?.masked}: ${reason}`);
+    logWarn('GeminiLive', `Failure (${source}) on ${this.activeKey?.label} (${this.activeKey?.masked}) model=${this.activeModel}: ${reason}`);
 
     if (this.activeKey && this.activeModel) {
       const kind = this.keyPool.reportError(this.activeKey.index, this.activeModel, err);
@@ -248,7 +260,7 @@ export class GeminiLiveManager extends EventEmitter {
     const code = ev?.code;
     const reason = ev?.reason || '';
     // Normal closure initiated by us won't reach here because this.active = false
-    console.warn(`[GeminiLive] WebSocket closed (code=${code}, reason=${reason})`);
+    logWarn('GeminiLive', `WebSocket closed (code=${code}, reason=${reason || '-'})`);
 
     const lower = String(reason).toLowerCase();
     if (
@@ -290,10 +302,11 @@ export class GeminiLiveManager extends EventEmitter {
 
   scheduleReconnect(delayMs) {
     this.clearReconnectTimer();
+    logInfo('GeminiLive', `Scheduling reconnect in ${delayMs}ms...`);
     this.reconnectTimer = setTimeout(() => {
       if (!this.active) return;
       this.connect().catch((err) => {
-        console.error('[GeminiLive] Reconnect error:', err);
+        logError('GeminiLive', 'Reconnect error:', err);
       });
     }, delayMs);
   }

@@ -15,8 +15,9 @@
   },
   "dependencies": {
     "@discordjs/opus": "^0.10.0",
-    "@discordjs/voice": "^0.18.0",
+    "@discordjs/voice": "^0.19.2",
     "@google/genai": "^1.0.0",
+    "@snazzah/davey": "^0.2.0",
     "discord.js": "^14.18.0",
     "dotenv": "^16.4.7",
     "libsodium-wrappers": "^0.7.15",

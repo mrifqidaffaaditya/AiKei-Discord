@@ -18,6 +18,7 @@ import {
   upsample24kMonoTo48kStereo,
 } from './audio-pipeline.js';
 import { GeminiLiveManager } from './gemini-live.js';
+import { logError, logInfo, logWarn } from './logger.js';
 
 /**
  * Coordinates one Discord Guild VoiceConnection + AudioPlayer + VoiceReceiver
@@ -67,8 +68,14 @@ export class GuildVoiceSession {
   }
 
   _bindPlayerEvents() {
+    this.player.on('stateChange', (oldState, newState) => {
+      if (oldState.status !== newState.status) {
+        logInfo(`Voice:${this.guild.id}`, `AudioPlayer: ${oldState.status} -> ${newState.status}`);
+      }
+    });
+
     this.player.on('error', (err) => {
-      console.error(`[VoiceSession:${this.guild.id}] AudioPlayer error:`, err.message);
+      logError(`Voice:${this.guild.id}`, 'AudioPlayer error:', err.message);
       this.interruptPlayback();
     });
   }
@@ -83,25 +90,29 @@ export class GuildVoiceSession {
     });
 
     this.gemini.on('interrupted', () => {
+      logInfo(`Voice:${this.guild.id}`, 'Barge-In (Gemini server interrupted): stopping playback.');
       this.interruptPlayback();
     });
 
     this.gemini.on('connected', ({ key, model, isFallbackModel, resumed }) => {
       const modeTag = isFallbackModel ? ' [Fallback Model]' : '';
       const resumeTag = resumed ? ' (resumed)' : '';
-      console.log(
-        `[VoiceSession:${this.guild.id}] Gemini Live connected${resumeTag}: ${key.label} (${key.masked}) | ${model}${modeTag}`
+      logInfo(
+        `Voice:${this.guild.id}`,
+        `Gemini Live connected${resumeTag}: ${key.label} (${key.masked}) | ${model}${modeTag}`
       );
     });
 
     this.gemini.on('failover', ({ fromKey, fromModel, reason }) => {
-      console.warn(
-        `[VoiceSession:${this.guild.id}] Failover from ${fromKey?.label} (${fromKey?.masked}) on ${fromModel}: ${reason}`
+      logWarn(
+        `Voice:${this.guild.id}`,
+        `Failover from ${fromKey?.label} (${fromKey?.masked}) on ${fromModel}: ${reason}`
       );
     });
 
     this.gemini.on('allKeysExhausted', async ({ retryMs }) => {
       const sec = Math.max(1, Math.ceil(retryMs / 1000));
+      logWarn(`Voice:${this.guild.id}`, `All API keys exhausted/cooldown. Auto-retry in ~${sec}s.`);
       this._playLocalBuffer(generateCooldownChime48kStereo());
       await this._sendTranscriptNotice(
         `⚠️ Semua API key Gemini sedang dalam cooldown. Asisten akan aktif kembali otomatis dalam ~${sec} detik.`
@@ -109,11 +120,13 @@ export class GuildVoiceSession {
     });
 
     this.gemini.on('inputTranscript', async (text) => {
+      logInfo(`Voice:${this.guild.id}`, `[User Speech] ${text}`);
       if (!this.config.voiceSettings?.enableTranscriptChannel) return;
       await this._sendTranscriptNotice(`🎙️ **User:** ${text}`);
     });
 
     this.gemini.on('outputTranscript', async (text) => {
+      logInfo(`Voice:${this.guild.id}`, `[AiKei Speech] ${text}`);
       if (!this.config.voiceSettings?.enableTranscriptChannel) return;
       await this._sendTranscriptNotice(`🤖 **AiKei:** ${text}`);
     });
@@ -186,36 +199,60 @@ export class GuildVoiceSession {
    * Connect to Discord Voice Channel and start Gemini Live session.
    */
   async start() {
+    logInfo(
+      `Voice:${this.guild.id}`,
+      `Joining voice channel "${this.voiceChannel.name}" (${this.voiceChannel.id})...`
+    );
+
     this.connection = joinVoiceChannel({
       channelId: this.voiceChannel.id,
       guildId: this.guild.id,
       adapterCreator: this.guild.voiceAdapterCreator,
       selfDeaf: false,
       selfMute: false,
+      debug: true,
     });
 
     this.connection.subscribe(this.player);
     this._bindConnectionEvents();
 
-    await entersState(this.connection, VoiceConnectionStatus.Ready, 15_000);
-    this._setupReceiver();
-    await this.gemini.connect();
-    this.checkEmptyChannel();
+    try {
+      await entersState(this.connection, VoiceConnectionStatus.Ready, 15_000);
+      logInfo(`Voice:${this.guild.id}`, 'VoiceConnection is Ready!');
+      this._setupReceiver();
+      await this.gemini.connect();
+      this.checkEmptyChannel();
+    } catch (err) {
+      logError(`Voice:${this.guild.id}`, `Failed to start voice session: ${err.message}`);
+      this.destroy('Start failed');
+      throw err;
+    }
   }
 
   _bindConnectionEvents() {
+    this.connection.on('stateChange', (oldState, newState) => {
+      logInfo(`Voice:${this.guild.id}`, `Connection: ${oldState.status} -> ${newState.status}`);
+    });
+
+    this.connection.on('debug', (message) => {
+      logInfo(`VoiceDebug:${this.guild.id}`, message);
+    });
+
     this.connection.on(VoiceConnectionStatus.Disconnected, async () => {
       if (this.destroyed) return;
+      logWarn(`Voice:${this.guild.id}`, 'VoiceConnection disconnected, attempting recovery...');
       try {
         await Promise.race([
           entersState(this.connection, VoiceConnectionStatus.Signalling, 5_000),
           entersState(this.connection, VoiceConnectionStatus.Connecting, 5_000),
         ]);
         this.reconnectAttempts = 0;
+        logInfo(`Voice:${this.guild.id}`, 'VoiceConnection recovered.');
       } catch {
         // Exponential backoff rejoin (1s, 2s, 4s, ..., max 15s)
         const delay = Math.min(15_000, 1000 * Math.pow(2, this.reconnectAttempts));
         this.reconnectAttempts += 1;
+        logWarn(`Voice:${this.guild.id}`, `Rejoining voice channel in ${delay}ms (attempt #${this.reconnectAttempts})...`);
         setTimeout(() => {
           if (this.destroyed || !this.connection) return;
           try {
@@ -228,7 +265,7 @@ export class GuildVoiceSession {
     });
 
     this.connection.on('error', (err) => {
-      console.error(`[VoiceSession:${this.guild.id}] VoiceConnection error:`, err.message);
+      logError(`Voice:${this.guild.id}`, 'VoiceConnection error:', err.message);
     });
   }
 
@@ -237,6 +274,8 @@ export class GuildVoiceSession {
     receiver.speaking.on('start', (userId) => {
       if (this.destroyed) return;
       if (this.subscriptions.has(userId)) return;
+
+      logInfo(`Voice:${this.guild.id}`, `User ${userId} started speaking (subscribing Opus stream).`);
 
       const opusStream = receiver.subscribe(userId, {
         end: {
@@ -252,7 +291,10 @@ export class GuildVoiceSession {
       });
 
       const cleanupSub = () => {
-        this.subscriptions.delete(userId);
+        if (this.subscriptions.has(userId)) {
+          logInfo(`Voice:${this.guild.id}`, `User ${userId} stopped speaking (stream closed).`);
+          this.subscriptions.delete(userId);
+        }
         try {
           opusStream.destroy();
         } catch {
@@ -274,11 +316,16 @@ export class GuildVoiceSession {
         const pcm16kMono = downsample48kStereoTo16kMono(pcm48kStereo);
         if (pcm16kMono.length === 0) return;
 
-        const { accept, isSpeech } = this.speakerGate.evaluate(userId, pcm16kMono);
+        const { accept, isSpeech, db, speakerChanged } = this.speakerGate.evaluate(userId, pcm16kMono);
         if (!accept) return;
+
+        if (speakerChanged) {
+          logInfo(`Voice:${this.guild.id}`, `Speaker lock acquired by ${userId} (${db.toFixed(1)} dBFS).`);
+        }
 
         // Instant client-side barge-in when user interrupts bot speech
         if (isSpeech && this.player.state.status === AudioPlayerStatus.Playing) {
+          logInfo(`Voice:${this.guild.id}`, `Barge-In (client VAD): user ${userId} interrupted bot playback.`);
           this.interruptPlayback();
         }
 
@@ -287,8 +334,14 @@ export class GuildVoiceSession {
 
       opusStream.on('end', cleanupSub);
       opusStream.on('close', cleanupSub);
-      opusStream.on('error', cleanupSub);
-      decoder.on('error', cleanupSub);
+      opusStream.on('error', (err) => {
+        logWarn(`Voice:${this.guild.id}`, `Opus stream error (${userId}): ${err.message}`);
+        cleanupSub();
+      });
+      decoder.on('error', (err) => {
+        logWarn(`Voice:${this.guild.id}`, `Opus decoder error (${userId}): ${err.message}`);
+        cleanupSub();
+      });
     });
   }
 
@@ -356,7 +409,7 @@ export class GuildVoiceSession {
   destroy(reason = 'Leave requested') {
     if (this.destroyed) return;
     this.destroyed = true;
-    console.log(`[VoiceSession:${this.guild.id}] Destroying session (${reason})`);
+    logInfo(`Voice:${this.guild.id}`, `Destroying session (${reason})`);
 
     if (this.emptyTimer) {
       clearTimeout(this.emptyTimer);
