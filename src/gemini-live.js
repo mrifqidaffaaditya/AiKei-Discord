@@ -31,6 +31,7 @@ export class GeminiLiveManager extends EventEmitter {
 
     this.active = false;
     this.connecting = false;
+    this.ready = false;
     this.reconnecting = false;
     this.startedAt = null;
     this.backoffAttempt = 0;
@@ -171,6 +172,7 @@ export class GeminiLiveManager extends EventEmitter {
     if (!msg) return;
 
     if (msg.setupComplete) {
+      this.ready = true;
       logInfo('GeminiLive', 'Session setupComplete received (ready for audio).');
     }
 
@@ -323,10 +325,10 @@ export class GeminiLiveManager extends EventEmitter {
    * @param {Buffer} pcm16kMono
    */
   sendAudio(pcm16kMono) {
-    if (!this.active || !this.session || this.connecting) return;
+    if (!this.active || !this.session || this.connecting || !this.ready) return;
     try {
       this.session.sendRealtimeInput({
-        media: {
+        audio: {
           data: pcm16kMono.toString('base64'),
           mimeType: 'audio/pcm;rate=16000',
         },
@@ -372,6 +374,7 @@ export class GeminiLiveManager extends EventEmitter {
   }
 
   closeUnderlyingSession() {
+    this.ready = false;
     if (this.session) {
       const s = this.session;
       this.session = null;
@@ -389,6 +392,7 @@ export class GeminiLiveManager extends EventEmitter {
   disconnect() {
     this.active = false;
     this.connecting = false;
+    this.ready = false;
     this.reconnecting = false;
     this.clearReconnectTimer();
     this.closeUnderlyingSession();
