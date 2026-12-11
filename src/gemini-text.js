@@ -12,7 +12,7 @@ import { GoogleGenAI } from '@google/genai';
  * @returns {Promise<{ text: string, keyLabel: string, keyMasked: string, model: string }>}
  */
 export async function generateTextFallbackReply(keyPool, config, userMessage, personaPrompt) {
-  const model = config.models.textFallback || 'gemini-3.5-flash-lite';
+  const model = config.models.textFallback || 'gemini-flash-lite-latest';
   const maxAttempts = Math.max(1, keyPool.size);
   let lastError = null;
 

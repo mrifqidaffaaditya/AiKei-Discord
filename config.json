@@ -2,9 +2,9 @@
   "rotationStrategy": "round-robin",
   "cooldownSeconds": 60,
   "models": {
-    "primaryLive": "gemini-3-flash-live",
-    "fallbackLive": "gemini-2.5-flash-native-audio-dialog",
-    "textFallback": "gemini-3.5-flash-lite"
+    "primaryLive": "gemini-3.1-flash-live-preview",
+    "fallbackLive": "gemini-2.5-flash-native-audio-latest",
+    "textFallback": "gemini-flash-lite-latest"
   },
   "voiceSettings": {
     "voiceName": "Aoede",
