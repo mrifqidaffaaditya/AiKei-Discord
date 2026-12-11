@@ -143,9 +143,11 @@ export class SpeakerGate {
     const db = calculateRmsDb(pcm16kMono);
     const isSpeech = db >= this.thresholdDb;
     const lockExpired = this.activeSpeakerId !== null && now - this.lastVoiceAt > this.tailDurationMs;
+    let streamEnded = false;
 
     if (lockExpired) {
       this.activeSpeakerId = null;
+      streamEnded = true;
     }
 
     if (isSpeech) {
@@ -153,17 +155,17 @@ export class SpeakerGate {
         const speakerChanged = this.activeSpeakerId !== userId;
         this.activeSpeakerId = userId;
         this.lastVoiceAt = now;
-        return { accept: true, isSpeech: true, db, speakerChanged };
+        return { accept: true, isSpeech: true, db, speakerChanged, streamEnded: false };
       }
       // Another user is actively speaking within their lock window
-      return { accept: false, isSpeech: true, db, speakerChanged: false };
+      return { accept: false, isSpeech: true, db, speakerChanged: false, streamEnded };
     }
 
     // Silence / below threshold: allow tail buffer only for the active speaker
     if (this.activeSpeakerId === userId && now - this.lastVoiceAt <= this.tailDurationMs) {
-      return { accept: true, isSpeech: false, db, speakerChanged: false };
+      return { accept: true, isSpeech: false, db, speakerChanged: false, streamEnded: false };
     }
 
-    return { accept: false, isSpeech: false, db, speakerChanged: false };
+    return { accept: false, isSpeech: false, db, speakerChanged: false, streamEnded };
   }
 }

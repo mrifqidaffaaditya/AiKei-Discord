@@ -351,6 +351,19 @@ export class GeminiLiveManager extends EventEmitter {
   }
 
   /**
+   * Notify Gemini Live API that the user's current audio utterance ended (flushes server VAD).
+   */
+  sendAudioStreamEnd() {
+    if (!this.active || !this.session || this.connecting || !this.ready) return;
+    try {
+      this.session.sendRealtimeInput({ audioStreamEnd: true });
+      logInfo('GeminiLive', 'Sent audioStreamEnd signal to flush response.');
+    } catch (err) {
+      logWarn('GeminiLive', `Failed to send audioStreamEnd: ${err.message}`);
+    }
+  }
+
+  /**
    * Send 16kHz Mono PCM audio chunk to Gemini Live API.
    * @param {Buffer} pcm16kMono
    */

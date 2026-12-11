@@ -150,10 +150,10 @@ export class GuildVoiceSession {
 
   _ensureOutputStream() {
     if (!this.outputStream || this.outputStream.destroyed) {
-      this.outputStream = new PassThrough({ highWaterMark: 1024 * 64 });
+      this.outputStream = new PassThrough({ highWaterMark: 4096 });
       const resource = createAudioResource(this.outputStream, {
         inputType: StreamType.Raw,
-        silencePaddingFrames: 5,
+        silencePaddingFrames: 2,
       });
       this.player.play(resource);
     }
@@ -280,7 +280,7 @@ export class GuildVoiceSession {
       const opusStream = receiver.subscribe(userId, {
         end: {
           behavior: EndBehaviorType.AfterSilence,
-          duration: 1000,
+          duration: 500,
         },
       });
 
@@ -294,6 +294,10 @@ export class GuildVoiceSession {
         if (this.subscriptions.has(userId)) {
           logInfo(`Voice:${this.guild.id}`, `User ${userId} stopped speaking (stream closed).`);
           this.subscriptions.delete(userId);
+          if (this.speakerGate.activeSpeakerId === userId) {
+            this.speakerGate.reset();
+            this.gemini.sendAudioStreamEnd();
+          }
         }
         try {
           opusStream.destroy();
@@ -316,7 +320,10 @@ export class GuildVoiceSession {
         const pcm16kMono = downsample48kStereoTo16kMono(pcm48kStereo);
         if (pcm16kMono.length === 0) return;
 
-        const { accept, isSpeech, db, speakerChanged } = this.speakerGate.evaluate(userId, pcm16kMono);
+        const { accept, isSpeech, db, speakerChanged, streamEnded } = this.speakerGate.evaluate(userId, pcm16kMono);
+        if (streamEnded) {
+          this.gemini.sendAudioStreamEnd();
+        }
         if (!accept) return;
 
         if (speakerChanged) {
