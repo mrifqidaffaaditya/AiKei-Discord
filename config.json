@@ -1,0 +1,24 @@
+{
+  "rotationStrategy": "round-robin",
+  "cooldownSeconds": 60,
+  "models": {
+    "primaryLive": "gemini-3-flash-live",
+    "fallbackLive": "gemini-2.5-flash-native-audio-dialog",
+    "textFallback": "gemini-3.5-flash-lite"
+  },
+  "voiceSettings": {
+    "voiceName": "Aoede",
+    "vadSilenceThresholdDb": -45,
+    "vadSilenceDurationMs": 500,
+    "enableTranscriptChannel": true,
+    "autoDisconnectEmptySeconds": 60,
+    "activationMode": "open",
+    "wakeWords": ["aikei", "gemini"]
+  },
+  "defaultPersona": "Kamu adalah asisten suara komunitas Discord yang ramah, responsif, berbicara bahasa Indonesia santai, dan menjawab secara ringkas.",
+  "personas": {
+    "Asisten Santai": "Kamu adalah asisten suara komunitas Discord yang ramah, responsif, berbicara bahasa Indonesia santai, dan menjawab secara ringkas.",
+    "Penerjemah Inggris-Indo": "Kamu adalah penerjemah real-time Bahasa Inggris dan Bahasa Indonesia yang akurat, natural, dan ringkas. Terjemahkan ucapan yang masuk ke bahasa lawannya tanpa basa-basi.",
+    "Moderator Game": "Kamu adalah moderator dan co-host voice channel gaming yang enerjik, membantu koordinasi tim, menjaga suasana tetap seru, dan menjawab singkat."
+  }
+}
