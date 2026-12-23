@@ -1,0 +1,32 @@
+# VCS & repo referensi nested (memiliki .git/remote sendiri)
+.git
+**/.git
+**/.gitignore
+discord-kei-bot-ai/
+
+# Dependensi & artefak lokal (dibangun ulang di dalam image)
+node_modules
+**/node_modules
+npm-debug.log*
+*.log
+
+# Rahasia — JANGAN pernah masuk ke build context/image. Runtime memakai --env-file.
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Direktori runtime agent (dibuat sebagai tmpfs/volume saat run)
+tmp/
+workspace/
+sandbox/
+.cache/
+coverage/
+
+# Lain-lain yang tidak dibutuhkan image
+.opencode/
+*.md
+!README.md
+Dockerfile
+docker-compose.yml
+.dockerignore

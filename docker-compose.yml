@@ -1,0 +1,80 @@
+# AiKei-Discord — deployment container yang diperketat.
+# Rahasia TIDAK di-bake ke image; teruskan saat runtime via --env-file (.env).
+#   cp .env.example .env  # lalu isi token/kredensial; chmod 600 .env
+#   docker compose up -d --build
+#
+# Catatan keamanan:
+# - Root filesystem read-only; hanya direktori tulis yang di-mount sebagai tmpfs noexec.
+# - Semua Linux capabilities di-drop; no-new-privileges; user non-root; batas PID/CPU/memori.
+# - docker/compose TIDAK dapat membatasi domain/egress jaringan. Untuk allowlist tujuan
+#   (Discord, Gemini, OpenAI-compatible, DB, MCP), pakai firewall host / egress proxy /
+#   jaringan terisolasi. Eksekusi kode (run_code) & browser (navigate_web) adalah tool
+#   Admin/Owner; untuk multi-user tidak tepercaya, jalankan di sandbox/VM terpisah (gVisor/Firecracker).
+
+services:
+  aikei-discord:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # "true" untuk menyertakan python3 (tool run_code Python). Default: tidak ada
+        # interpreter Python di image (jalur eksekusi OS-level paling berisiko absen).
+        WITH_PYTHON: "false"
+    image: aikei-discord:hardened
+    container_name: aikei-discord
+    restart: unless-stopped
+
+    # Image sudah memakai tini sebagai ENTRYPOINT dan USER node (1000:1000).
+    user: "1000:1000"
+
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      TZ: UTC
+      # Path ini selaras dengan .env.example (/home/container/...). Jika Anda mengubah
+      # TMP_DIR/WORKSPACE_DIR/SANDBOX_DIR di .env, sesuaikan juga tmpfs di bawah.
+      TMP_DIR: /home/container/tmp
+      WORKSPACE_DIR: /home/container/workspace
+      SANDBOX_DIR: /home/container/sandbox
+      PLAYWRIGHT_BROWSERS_PATH: /home/container/.cache/ms-playwright
+      PLAYWRIGHT_ENABLED: "false"
+
+    read_only: true
+
+    # Sumber env: file .env di host. Nilainya disuntikkan sebagai environment
+    # kontainer (env_file) dan file yang sama di-mount read-only ke path yang
+    # dibaca loader dotenv aplikasi (/home/container/.env). Keduanya dari .env host.
+    volumes:
+      - ./.env:/home/container/.env:ro
+
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777,size=64m
+      - /home/container/tmp:rw,noexec,nosuid,uid=1000,gid=1000,size=128m
+      - /home/container/sandbox:rw,noexec,nosuid,uid=1000,gid=1000,size=64m
+      - /home/container/workspace:rw,noexec,nosuid,uid=1000,gid=1000,size=128m
+      - /home/container/.cache:rw,nosuid,uid=1000,gid=1000,size=64m
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 2.0
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    stop_grace_period: 20s
+
+    # Bot hanya membuat koneksi KELUAR — tidak ada port inbound/EXPOSE.
+    # Jika MySQL/DB berjalan di HOST (bukan container lain), gunakan DB_HOST=host.docker.internal
+    # dan aktifkan pemetaan host-gateway di bawah. Untuk DB di container lain, taruh di jaringan
+    # compose yang sama dan set DB_HOST=<nama-service>.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
