@@ -1,10 +1,32 @@
-import { Client, EmbedBuilder, Events, GatewayIntentBits, REST, Routes } from 'discord.js';
-import { loadConfig } from './config.js';
+import {
+  Client,
+  EmbedBuilder,
+  Events,
+  GatewayIntentBits,
+  Partials,
+  REST,
+  Routes,
+  ActivityType,
+  AttachmentBuilder,
+  PermissionFlagsBits,
+  MessageFlags,
+} from 'discord.js';
+import fs from 'node:fs';
+import { loadConfig, CONFIG } from './config.js';
 import { KeyPoolManager } from './key-pool.js';
 import { GuildVoiceSession } from './voice-session.js';
-import { generateTextFallbackReply } from './gemini-text.js';
 import { buildCommands, parsePrefixCommand } from './commands.js';
 import { logError, logInfo, logWarn } from './logger.js';
+import { HELP_CHUNKS } from './help.js';
+import { getServerMemory, upsertMemory } from './memory.js';
+import { addHistory, getHistory } from './history.js';
+import { generateReply, extractMemory, shouldExtractMemory } from './ai.js';
+import { handleInteraction, handleLegacyCommand } from './agent-commands.js';
+import { initDb, isAllowedChannel, getPersonality, db } from './db.js';
+import { initMcp } from './mcp/index.js';
+import { startObserverCron } from './skills/observer.js';
+import { createSkill } from './skills/index.js';
+import { setupBrowser } from './browser-setup.js';
 
 let config = loadConfig();
 const keyPool = new KeyPoolManager(config.apiKeys, {
@@ -15,6 +37,51 @@ const keyPool = new KeyPoolManager(config.apiKeys, {
 const activeSessions = new Map();
 /** @type {Map<string, { name: string, prompt: string }>} guildId -> persona override */
 const guildPersonas = new Map();
+
+// === State & helper untuk agent teks (discord-kei-bot-ai) ===
+let debugMode = false;
+const MAX_MSG_LENGTH = 2000;
+
+function splitMessage(text, maxLength = MAX_MSG_LENGTH) {
+  if (text.length <= maxLength) return [text];
+  const chunks = [];
+  let remaining = text;
+  while (remaining.length > 0) {
+    let splitAt = remaining.lastIndexOf('\n', maxLength);
+    if (splitAt <= 0) splitAt = maxLength;
+    chunks.push(remaining.slice(0, splitAt));
+    remaining = remaining.slice(splitAt);
+  }
+  return chunks;
+}
+
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+function startSpinner(label) {
+  let i = 0;
+  const id = setInterval(() => {
+    process.stdout.write(`\r${SPINNER_FRAMES[i % SPINNER_FRAMES.length]} ${label}`);
+    i++;
+  }, 80);
+  return {
+    update(newLabel) { label = newLabel; },
+    stop(finalMsg) {
+      clearInterval(id);
+      process.stdout.write(`\r✅ ${finalMsg}\n`);
+    },
+    fail(errMsg) {
+      clearInterval(id);
+      process.stdout.write(`\r❌ ${errMsg}\n`);
+    },
+  };
+}
+
+function startTypingLoop(channel) {
+  channel.sendTyping().catch(() => {});
+  const id = setInterval(() => {
+    channel.sendTyping().catch(() => {});
+  }, 8000);
+  return () => clearInterval(id);
+}
 
 function formatDuration(totalSeconds) {
   const hrs = Math.floor(totalSeconds / 3600);
@@ -329,7 +396,9 @@ const client = new Client({
     GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
+    GatewayIntentBits.DirectMessages,
   ],
+  partials: [Partials.Channel, Partials.Message, Partials.User, Partials.GuildMember],
 });
 
 client.once(Events.ClientReady, async (readyClient) => {
@@ -337,6 +406,16 @@ client.once(Events.ClientReady, async (readyClient) => {
     'Discord',
     `Logged in as ${readyClient.user.tag} | Guilds: ${readyClient.guilds.cache.size} | API Keys: ${keyPool.size} | Prefix: "${config.discord.commandPrefix}"`
   );
+
+  // Inisialisasi fitur agent (discord-kei-bot-ai). Masing-masing dipisah try/catch
+  // agar kegagalan satu komponen (mis. MySQL tidak tersedia) tidak mematikan bot voice.
+  try { await setupBrowser(); } catch (e) { console.error('[Browser] setup failed:', e?.message || e); }
+  try { await initDb(); console.log('[DB] Database tables initialized.'); } catch (e) { console.error('[DB] init failed:', e?.message || e); }
+  try { await initMcp(); console.log('[MCP] Client engine initialized.'); } catch (e) { console.error('[MCP] init failed:', e?.message || e); }
+  try { startObserverCron(readyClient); console.log('[Observer] Skill observation cron started.'); } catch (e) { console.error('[Observer] failed:', e?.message || e); }
+
+  try { readyClient.user.setActivity('/help untuk menu', { type: ActivityType.Watching }); } catch { /* abaikan */ }
+
   await registerSlashCommands(readyClient);
 });
 
@@ -364,123 +443,499 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   }
 });
 
-client.on(Events.MessageCreate, async (message) => {
-  if (message.author.bot || !message.guild) return;
+client.on(Events.MessageCreate, async (msg) => {
+  if (msg.author.bot) return;
 
-  // 1. Check alternative prefix command (e.g., "ak join", "ak leave", "ak status")
-  const prefix = config.discord.commandPrefix || 'ak';
-  const parsed = parsePrefixCommand(message.content, prefix);
-  if (parsed) {
-    let statusMessage = null;
-    const ctx = {
-      source: `prefix:${prefix}`,
-      guild: message.guild,
-      member: message.member || (await message.guild.members.fetch(message.author.id)),
-      channel: message.channel,
-      reply: (payload) => {
-        const opts = typeof payload === 'string' ? { content: payload } : { ...payload };
-        delete opts.ephemeral;
-        return message.reply(opts);
-      },
-      defer: async () => {
-        await message.channel.sendTyping();
-      },
-      editReply: async (payload) => {
-        const opts = typeof payload === 'string' ? { content: payload } : payload;
-        if (statusMessage) {
-          return statusMessage.edit(opts);
-        }
-        statusMessage = await message.reply(opts);
-        return statusMessage;
-      },
+  const isDM = !msg.guild;
+  const voicePrefix = config.discord.commandPrefix || 'ak';
+  const VOICE_COMMANDS = new Set(['join', 'leave', 'reset', 'status', 'reload', 'persona', 'mode']);
+
+  // ── Router prefix terpadu: `ak` (utama, bisa diubah) dan `!ai` (alias lama) ──
+  let unified = null;
+
+  const akParsed = msg.guild ? parsePrefixCommand(msg.content, voicePrefix) : null;
+  if (akParsed) {
+    unified = {
+      command: akParsed.command,
+      restArgs: akParsed.args,
+      fullArgs: [akParsed.command, ...akParsed.args],
+      rawArgs: akParsed.rawArgs,
+      via: voicePrefix,
     };
+  } else {
+    const tm = (msg.content || '').trim().match(/^!ai(?:\s+([\s\S]*))?$/i);
+    if (tm) {
+      const body = (tm[1] || '').trim();
+      const sp = body.search(/\s/);
+      const cmd = (sp === -1 ? body : body.slice(0, sp)).toLowerCase();
+      const raw = sp === -1 ? '' : body.slice(sp + 1).trim();
+      const rest = raw ? raw.split(/\s+/) : [];
+      const command = cmd || 'help';
+      unified = { command, restArgs: rest, fullArgs: [command, ...rest], rawArgs: raw, via: '!ai' };
+    }
+  }
 
+  if (unified) {
+    const { command, fullArgs, restArgs, rawArgs, via } = unified;
+    logInfo('Command', `[${via}] user=${msg.author.tag} guild=${msg.guild?.name || 'DM'} cmd="${command}"`);
+
+    // Help terpadu (guild & DM).
+    if (command === 'help') {
+      try {
+        await msg.reply(HELP_CHUNKS[0]);
+        for (let i = 1; i < HELP_CHUNKS.length; i++) {
+          await msg.channel.send(HELP_CHUNKS[i]).catch(() => {});
+        }
+      } catch (e) {
+        console.error('[help]', e?.message || e);
+      }
+      return;
+    }
+
+    // Perintah suara (Gemini Live) — hanya di dalam guild.
+    if (VOICE_COMMANDS.has(command)) {
+      if (!msg.guild || !msg.member) {
+        await msg.reply('❌ Perintah suara hanya bisa digunakan di dalam server.').catch(() => {});
+        return;
+      }
+
+      let statusMessage = null;
+      const ctx = {
+        source: `prefix:${via}`,
+        guild: msg.guild,
+        member: msg.member,
+        channel: msg.channel,
+        reply: (payload) => {
+          const opts = typeof payload === 'string' ? { content: payload } : { ...payload };
+          delete opts.ephemeral;
+          return msg.reply(opts);
+        },
+        defer: async () => { await msg.channel.sendTyping(); },
+        editReply: async (payload) => {
+          const opts = typeof payload === 'string' ? { content: payload } : payload;
+          if (statusMessage) return statusMessage.edit(opts);
+          statusMessage = await msg.reply(opts);
+          return statusMessage;
+        },
+      };
+
+      try {
+        await executeCommand(ctx, command, { rawInput: rawArgs, mode: restArgs[0] });
+      } catch (err) {
+        console.error(`[Discord] Error handling prefix "${via} ${command}":`, err);
+        await msg.reply(`⚠️ Terjadi kesalahan: ${err.message}`).catch(() => {});
+      }
+      return;
+    }
+
+    // Perintah agent (!ai ... atau ak <perintah-agent>).
+    const guildId = isDM ? `dm_${msg.author.id}` : msg.guild.id;
+    const userId = msg.author.id;
+    const isBotAdmin = CONFIG.adminIds.includes(userId);
     try {
-      await executeCommand(ctx, parsed.command, {
-        rawInput: parsed.rawArgs,
-        mode: parsed.args[0],
-      });
+      const newDebugMode = await handleLegacyCommand(msg, fullArgs, { guildId, userId, isBotAdmin, debug: debugMode });
+      if (typeof newDebugMode === 'boolean') debugMode = newDebugMode;
     } catch (err) {
-      console.error(`[Discord] Error handling prefix "${prefix} ${parsed.command}":`, err);
-      await message.reply(`⚠️ Terjadi kesalahan: ${err.message}`).catch(() => {});
+      console.error('[MessageCreate] agent command error:', err);
+      await msg.reply('❌ Terjadi kesalahan saat menjalankan perintah.').catch(() => {});
     }
     return;
   }
 
-  // 2. FR-6: Text Chat Fallback when bot is @mentioned while NOT in a voice channel
-  if (!message.mentions.has(client.user)) return;
-  if (activeSessions.has(message.guild.id)) return;
+  // ── Chat bebas agent: DM, channel yang di-setup, atau saat bot di-mention ──
+  const guildId = isDM ? `dm_${msg.author.id}` : msg.guild.id;
+  const userId = msg.author.id;
+  const userTag = isDM ? msg.author.username : (msg.member?.displayName || msg.author.displayName || msg.author.username);
+  const isBotAdmin = CONFIG.adminIds.includes(userId);
+  const isMentioned = msg.mentions.users.has(client.user.id);
 
-  const cleanPrompt = message.content
-    .replace(new RegExp(`<@!?${client.user.id}>`, 'g'), '')
-    .trim();
-
-  if (!cleanPrompt) {
-    await message.reply(
-      `Halo! Gunakan \`/join\` atau \`${prefix} join\` di Voice Channel untuk ngobrol suara, atau mention aku dengan pertanyaan teks.`
-    );
-    return;
+  let isSetupChannel = false;
+  if (!isDM && msg.guild) {
+    try {
+      isSetupChannel = await isAllowedChannel(guildId, msg.channel.id);
+    } catch {
+      isSetupChannel = false;
+    }
+    if (!isSetupChannel && CONFIG.allowedChannels.includes(msg.channel.id)) isSetupChannel = true;
   }
 
+  if (!isDM && !isSetupChannel && !isMentioned) return;
+
+  // FR-6: saat sesi suara Gemini Live aktif, mention biasa di channel umum
+  // (di luar channel setup agent) tidak dibalas via teks agar tidak bersaing dengan voice.
+  if (!isDM && isMentioned && !isSetupChannel && activeSessions.has(guildId)) return;
+
   try {
-    logInfo('TextFallback', `Mention from ${message.author.tag} in #${message.channel.name}: "${cleanPrompt}"`);
-    await message.channel.sendTyping();
-    const persona = guildPersonas.get(message.guild.id)?.prompt || config.defaultPersona;
-    const result = await generateTextFallbackReply(keyPool, config, cleanPrompt, persona);
-    logInfo('TextFallback', `Reply sent via ${result.keyLabel}(${result.keyMasked}) model=${result.model}`);
-    const replyText =
-      result.text.length > 1950 ? `${result.text.slice(0, 1947)}...` : result.text;
-    await message.reply(replyText);
-  } catch (err) {
-    logError('TextFallback', 'Failed to generate text reply:', err.message);
-    await message.reply(`⚠️ Gagal memproses pesan: ${err.message}`);
+    let cleanInput = msg.content.replace(new RegExp(`<@!?${client.user.id}>`, 'g'), '').trim();
+
+    const imageAttachments = msg.attachments
+      ? [...msg.attachments.values()].filter((att) => att.contentType?.startsWith('image/'))
+      : [];
+
+    if (msg.reference) {
+      try {
+        const referencedMsg = await msg.channel.messages.fetch(msg.reference.messageId);
+        if (referencedMsg) {
+          const refAuthor = referencedMsg.author.bot ? 'Bot' : (referencedMsg.member?.displayName || referencedMsg.author.username);
+          cleanInput = `[Membalas pesan dari ${refAuthor}: "${referencedMsg.content}"]\n\n${cleanInput}`;
+        }
+      } catch { /* abaikan pesan referensi yang tidak ada */ }
+    }
+
+    if (!cleanInput && imageAttachments.length === 0) return;
+    if (!cleanInput && imageAttachments.length > 0) cleanInput = 'Tolong analisis gambar ini.';
+
+    console.log(`[Message] Processing from ${msg.author.tag} (${userTag}) in ${guildId} | images: ${imageAttachments.length}`);
+    const stopTyping = startTypingLoop(msg.channel);
+    const spinner = startSpinner(`[${userTag}] Mengambil data...`);
+
+    try {
+      const serverMemory = await getServerMemory(guildId);
+      const history = await getHistory(guildId);
+      const taggedInput = `[${userTag}]: ${cleanInput}`;
+
+      await addHistory(guildId, 'user', taggedInput, userTag);
+
+      const start = Date.now();
+
+      let serverPersonality = CONFIG.personality;
+      if (!isDM) {
+        const customPersonality = await getPersonality(guildId);
+        if (customPersonality) serverPersonality = customPersonality;
+      }
+
+      const userTagMap = { [userId]: userTag };
+      const uniqueUserIds = [...new Set(serverMemory.map((m) => m.user_id))];
+      if (!isDM && msg.guild) {
+        for (const uid of uniqueUserIds) {
+          if (!userTagMap[uid]) {
+            try {
+              const member = await msg.guild.members.fetch(uid).catch(() => null);
+              if (member) userTagMap[uid] = member.displayName || member.user.username;
+            } catch { /* skip user tidak ditemukan */ }
+          }
+        }
+      }
+
+      spinner.update(`[${userTag}] Generating AI reply...`);
+
+      let visionUserInput = taggedInput;
+      if (imageAttachments.length > 0) {
+        visionUserInput = [
+          { type: 'text', text: taggedInput },
+          ...imageAttachments.map((att) => ({ type: 'image_url', image_url: { url: att.url, detail: 'high' } })),
+        ];
+        console.log(`[Vision] Mengirim ${imageAttachments.length} gambar ke API untuk analisis`);
+      }
+
+      const TOOL_ICONS = {
+        web_search: '🔍', fetch_url: '🌐', navigate_web: '🖥️', run_code: '💻',
+        file_operation: '📁', download_file: '📥', http_request: '📡', create_custom_tool: '🛠️',
+      };
+      const getToolIcon = (name) => (name.startsWith('mcp__') ? '🔌' : (TOOL_ICONS[name] || '⚙️'));
+
+      function previewArgs(toolName, args) {
+        if (!args || Object.keys(args).length === 0) return '';
+        if (toolName === 'web_search') return `**"${String(args.query || '').slice(0, 60)}"**`;
+        if (toolName === 'fetch_url') { try { return `\`${new URL(args.url).hostname}\``; } catch { return `\`${String(args.url).slice(0, 40)}\``; } }
+        if (toolName === 'navigate_web') {
+          const steps = args.steps || [];
+          if (steps.length === 0) return '';
+          const firstAction = steps[0].action || '';
+          const hasScreenshot = steps.some((s) => s.action === 'screenshot');
+          const firstUrl = steps.find((s) => s.url)?.url || '';
+          let preview = `\`${firstAction}\``;
+          if (firstUrl) { try { preview += ` \`${new URL(firstUrl).hostname}\``; } catch { /* abaikan */ } }
+          if (hasScreenshot) preview += ' 📷';
+          preview += steps.length > 1 ? ` +${steps.length - 1} aksi` : '';
+          return preview;
+        }
+        if (toolName === 'run_code') return `lang: \`${args.language || 'js'}\``;
+        if (toolName === 'file_operation') return `\`${args.operation || ''}\` → \`${String(args.path || '').slice(0, 30)}\``;
+        if (toolName === 'http_request') return `\`${args.method || 'GET'}\` ${String(args.url || '').slice(0, 40)}`;
+        if (toolName === 'download_file') { try { return `\`${new URL(args.url).hostname}\``; } catch { return ''; } }
+        if (toolName.startsWith('mcp__')) { const parts = toolName.split('__'); return `\`${parts[2] || ''}\``; }
+        const first = Object.entries(args)[0];
+        return first ? `\`${String(first[1]).slice(0, 40)}\`` : '';
+      }
+
+      const progressLog = [];
+      let lastProgressEdit = 0;
+      const EDIT_THROTTLE_MS = 1500;
+      let progressMsg = null;
+
+      function buildProgressText() {
+        const elapsed = Math.round((Date.now() - start) / 1000);
+        const lines = [`⏳ **Memproses...** *(${elapsed}s)*\n`];
+        for (const entry of progressLog) {
+          const { icon, label, argsPreview, status, duration } = entry;
+          const argStr = argsPreview ? ` — ${argsPreview}` : '';
+          if (status === 'running') {
+            lines.push(`${icon} \`${label}\`${argStr}`);
+          } else if (status === 'done') {
+            const durStr = duration ? ` *(${(duration / 1000).toFixed(1)}s)*` : '';
+            lines.push(`✅ ~~\`${label}\`~~${argStr}${durStr}`);
+          } else if (status === 'error') {
+            lines.push(`❌ \`${label}\`${argStr}`);
+          }
+        }
+        return lines.join('\n').slice(0, 1900);
+      }
+
+      async function flushProgress(force = false) {
+        if (!progressMsg) return;
+        const now = Date.now();
+        if (!force && now - lastProgressEdit < EDIT_THROTTLE_MS) return;
+        lastProgressEdit = now;
+        await progressMsg.edit(buildProgressText()).catch(() => {});
+      }
+
+      progressMsg = await msg.reply('⏳ **Memproses...**').catch(() => null);
+
+      const onIteration = async () => { await flushProgress(); };
+      const onToolStart = async (toolName, args) => {
+        const icon = getToolIcon(toolName);
+        const argsPreview = previewArgs(toolName, args);
+        progressLog.push({ icon, label: toolName, argsPreview, status: 'running', duration: null });
+        spinner.update(`[${userTag}] Tool: ${toolName}`);
+        await flushProgress(true);
+      };
+      const onToolEnd = async (toolName, result) => {
+        for (let i = progressLog.length - 1; i >= 0; i--) {
+          if (progressLog[i].label === toolName && progressLog[i].status === 'running') {
+            progressLog[i].status = result.success ? 'done' : 'error';
+            progressLog[i].duration = result.duration;
+            break;
+          }
+        }
+        await flushProgress(true);
+      };
+
+      const progressInterval = setInterval(() => flushProgress(), 10000);
+
+      const timeoutPromise = new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('TIMEOUT_EXCEEDED')), CONFIG.agent.timeoutMs);
+      });
+
+      const agentPromise = generateReply({
+        system: serverPersonality,
+        history,
+        memory: serverMemory,
+        userInput: visionUserInput,
+        userTagMap,
+        debug: debugMode,
+        userId,
+        guildId,
+        onIteration,
+        onToolStart,
+        onToolEnd,
+      });
+
+      let ai;
+      try {
+        ai = await Promise.race([agentPromise, timeoutPromise]);
+      } finally {
+        clearInterval(progressInterval);
+      }
+
+      let newMem = [];
+      if (shouldExtractMemory(cleanInput)) {
+        spinner.update(`[${userTag}] Extracting memory...`);
+        const userMemoryOnly = serverMemory.filter((m) => m.user_id === userId);
+        newMem = await extractMemory(cleanInput, ai.text, userMemoryOnly, userTag);
+        if (newMem.length) {
+          console.log(`\n[Memory] Extracted ${newMem.length} for ${userTag}:`, newMem.map((m) => `${m.key}=${m.value}`).join(', '));
+          await upsertMemory(guildId, userId, newMem);
+        }
+      }
+
+      await addHistory(guildId, 'assistant', ai.text, 'Bot');
+
+      let replyText = ai.text;
+      if (!replyText || !replyText.trim()) {
+        replyText = '🤔 Hmm, aku nggak bisa merespon itu. Coba lagi ya!';
+      }
+      if (ai.toolSequence && ai.toolSequence.length > 0) {
+        replyText += `\n\n⚙️ **Tools Used:** ${ai.toolSequence.map((t) => `\`${t}\``).join(' ➔ ')}`;
+      }
+      if (debugMode) {
+        replyText += `\n\n\`\`\`\nDEBUG\ntokens: ${JSON.stringify(ai.usage)}\nlatency: ${Date.now() - start}ms\niterations: ${ai.iterations}\nmemory_count: ${serverMemory.length}\nmemory_added: ${JSON.stringify(newMem)}\n\`\`\``;
+      }
+
+      stopTyping();
+      spinner.stop(`[${userTag}] Replied (${Date.now() - start}ms)`);
+
+      const files = [];
+      if (ai.attachments && ai.attachments.length > 0) {
+        for (const att of ai.attachments) {
+          if (fs.existsSync(att.filepath)) files.push(new AttachmentBuilder(att.filepath, { name: att.filename }));
+        }
+      }
+
+      const chunks = splitMessage(replyText);
+      if (progressMsg) {
+        try {
+          await progressMsg.edit({ content: chunks[0], files });
+        } catch (editErr) {
+          console.warn(`[Reply] Failed to edit progress message: ${editErr.message}`);
+          await msg.reply({ content: chunks[0], files }).catch(() => {});
+        }
+      } else {
+        await msg.reply({ content: chunks[0], files }).catch(() => {});
+      }
+
+      for (let i = 1; i < chunks.length; i++) {
+        await msg.channel.send(chunks[i]);
+      }
+
+      if (ai.attachments && ai.attachments.length > 0) {
+        for (const att of ai.attachments) {
+          fs.unlink(att.filepath, (err) => {
+            if (err) console.error(`[Cleanup] Gagal menghapus file temp ${att.filepath}:`, err.message);
+          });
+        }
+      }
+    } catch (innerErr) {
+      stopTyping();
+      spinner.fail(`[${userTag}] Error: ${innerErr.message}`);
+
+      if (innerErr.message === 'TIMEOUT_EXCEEDED') {
+        const timeoutText = `❌ Pemrosesan dihentikan karena melebihi batas waktu ${CONFIG.agent.timeoutMs / 1000} detik.`;
+        try {
+          if (progressMsg) await progressMsg.edit(timeoutText);
+          else await msg.reply(timeoutText);
+        } catch {
+          await msg.channel.send(timeoutText).catch(() => {});
+        }
+      } else {
+        throw innerErr;
+      }
+    }
+  } catch (error) {
+    console.error('[messageCreate] Error:', error);
+    try {
+      await msg.reply('❌ Terjadi kesalahan saat memproses pesan.');
+    } catch {
+      await msg.channel.send('❌ Terjadi kesalahan saat memproses pesan.').catch(console.error);
+    }
   }
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
+  // 1) Tombol Accept/Reject untuk saran skill otomatis (dari sistem auto-skill agent).
+  if (interaction.isButton()) {
+    const customId = interaction.customId;
+    if (customId.startsWith('skill_suggest_accept_') || customId.startsWith('skill_suggest_reject_')) {
+      const isAccept = customId.startsWith('skill_suggest_accept_');
+      const suggestionId = parseInt(customId.split('_').pop(), 10);
+
+      const isUserAdmin = interaction.member?.permissions.has(PermissionFlagsBits.ManageGuild);
+      if (!isUserAdmin) {
+        return interaction.reply({ content: '⛔ Hanya Admin Server yang dapat menerima atau menolak saran skill.', flags: MessageFlags.Ephemeral });
+      }
+
+      await interaction.deferUpdate();
+
+      try {
+        const [rows] = await db.query('SELECT * FROM skill_suggestions WHERE id = ?', [suggestionId]);
+        if (rows.length === 0) {
+          return interaction.followUp({ content: '❌ Rekomendasi skill tidak ditemukan.', flags: MessageFlags.Ephemeral });
+        }
+
+        const suggestion = rows[0];
+        if (suggestion.status !== 'pending') {
+          return interaction.followUp({ content: `⚠️ Rekomendasi ini sudah diproses (${suggestion.status}).`, flags: MessageFlags.Ephemeral });
+        }
+
+        let skillData = suggestion.suggested_skill;
+        if (typeof skillData === 'string') {
+          skillData = JSON.parse(skillData);
+        }
+
+        if (isAccept) {
+          await createSkill(suggestion.guild_id, interaction.user.id, skillData);
+          await db.query("UPDATE skill_suggestions SET status = 'accepted' WHERE id = ?", [suggestionId]);
+          await interaction.editReply({
+            content: `✅ Skill \`${skillData.name}\` telah berhasil dibuat secara otomatis!`,
+            embeds: [],
+            components: [],
+          });
+        } else {
+          await db.query("UPDATE skill_suggestions SET status = 'rejected' WHERE id = ?", [suggestionId]);
+          await interaction.editReply({
+            content: '❌ Rekomendasi skill diabaikan.',
+            embeds: [],
+            components: [],
+          });
+        }
+      } catch (err) {
+        console.error('Error handling suggestion button:', err);
+        await interaction.followUp({ content: `❌ Gagal memproses: ${err.message}`, flags: MessageFlags.Ephemeral });
+      }
+      return;
+    }
+  }
+
+  // 2) Slash command.
   if (!interaction.isChatInputCommand()) return;
-  if (!interaction.guild) {
-    await interaction.reply({ content: 'Perintah ini hanya bisa digunakan di dalam server.', ephemeral: true });
+
+  const commandName = interaction.commandName;
+  const VOICE_SLASH = new Set(['join', 'leave', 'reset', 'status', 'reload', 'persona', 'mode']);
+
+  // ── Routing perintah voice (Gemini Live) ──
+  if (VOICE_SLASH.has(commandName)) {
+    if (!interaction.guild) {
+      await interaction.reply({ content: 'Perintah ini hanya bisa digunakan di dalam server.', ephemeral: true });
+      return;
+    }
+
+    const member =
+      interaction.member && 'voice' in interaction.member
+        ? interaction.member
+        : await interaction.guild.members.fetch(interaction.user.id);
+
+    const ctx = {
+      source: 'slash',
+      guild: interaction.guild,
+      member,
+      channel: interaction.channel,
+      reply: (payload) => interaction.reply(payload),
+      defer: () => interaction.deferReply(),
+      editReply: (payload) => interaction.editReply(payload),
+    };
+
+    try {
+      await executeCommand(ctx, commandName, {
+        preset: commandName === 'persona' ? interaction.options.getString('preset', true) : undefined,
+        customPrompt: commandName === 'persona' ? interaction.options.getString('custom_prompt') : undefined,
+        mode: commandName === 'mode' ? interaction.options.getString('aktivasi', true) : undefined,
+      });
+    } catch (err) {
+      console.error(`[Discord] Error handling /${commandName}:`, err);
+      const emsg = `⚠️ Terjadi kesalahan: ${err.message}`;
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply(emsg).catch(() => {});
+      } else {
+        await interaction.reply({ content: emsg, ephemeral: true }).catch(() => {});
+      }
+    }
     return;
   }
 
-  const member =
-    interaction.member && 'voice' in interaction.member
-      ? interaction.member
-      : await interaction.guild.members.fetch(interaction.user.id);
+  // ── Routing perintah agent (tools/skills/mcp/admin/help), mendukung DM ──
+  const isDM = !interaction.guildId;
+  const guildId = isDM ? `dm_${interaction.user.id}` : interaction.guildId;
+  const userId = interaction.user.id;
+  const isBotAdmin = CONFIG.adminIds.includes(userId);
 
-  const ctx = {
-    source: 'slash',
-    guild: interaction.guild,
-    member,
-    channel: interaction.channel,
-    reply: (payload) => interaction.reply(payload),
-    defer: () => interaction.deferReply(),
-    editReply: (payload) => interaction.editReply(payload),
-  };
-
+  console.log(`[Interaction] /${commandName} by ${interaction.user.tag}`);
   try {
-    await executeCommand(ctx, interaction.commandName, {
-      preset:
-        interaction.commandName === 'persona'
-          ? interaction.options.getString('preset', true)
-          : undefined,
-      customPrompt:
-        interaction.commandName === 'persona'
-          ? interaction.options.getString('custom_prompt')
-          : undefined,
-      mode:
-        interaction.commandName === 'mode'
-          ? interaction.options.getString('aktivasi', true)
-          : undefined,
-    });
+    const newDebugMode = await handleInteraction(interaction, { guildId, userId, isBotAdmin, debug: debugMode });
+    if (typeof newDebugMode === 'boolean') debugMode = newDebugMode;
   } catch (err) {
-    console.error(`[Discord] Error handling /${interaction.commandName}:`, err);
-    const msg = `⚠️ Terjadi kesalahan: ${err.message}`;
-    if (interaction.deferred || interaction.replied) {
-      await interaction.editReply(msg).catch(() => {});
-    } else {
-      await interaction.reply({ content: msg, ephemeral: true }).catch(() => {});
+    console.error(`[Interaction] Error /${commandName}:`, err);
+    if (!interaction.replied && !interaction.deferred) {
+      await interaction.reply({ content: '❌ Terjadi kesalahan saat memproses perintah.', ephemeral: true }).catch(() => {});
     }
   }
 });
@@ -499,4 +954,9 @@ if (!config.discord.token) {
   process.exit(1);
 }
 
-client.login(config.discord.token);
+client.on(Events.Error, (error) => console.error('[Discord] Error:', error));
+
+client.login(config.discord.token).catch((err) => {
+  console.error('[Login] Failed:', err);
+  process.exit(1);
+});

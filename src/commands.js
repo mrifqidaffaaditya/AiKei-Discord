@@ -1,6 +1,10 @@
 import { SlashCommandBuilder } from 'discord.js';
+import { commands as agentCommands } from './register-commands.js';
 
-export function buildCommands() {
+/**
+ * Command slash khusus voice (Gemini Live).
+ */
+function buildVoiceCommands() {
   return [
     new SlashCommandBuilder()
       .setName('join')
@@ -61,6 +65,14 @@ export function buildCommands() {
 }
 
 /**
+ * Gabungan semua slash command: voice (Gemini Live) + agent (tools/skills/mcp/admin).
+ * Didaftarkan oleh index.js (ready & guild-create) dan deploy-commands.js.
+ */
+export function buildCommands() {
+  return [...buildVoiceCommands(), ...agentCommands];
+}
+
+/**
  * Parse alternative prefix text commands like `ak join`, `ak status`, `ak persona Custom ...`, `ak mode open`.
  * @param {string} content
  * @param {string} [prefix='ak']
@@ -79,4 +91,3 @@ export function parsePrefixCommand(content, prefix = 'ak') {
   const args = rawArgs ? rawArgs.split(/\s+/) : [];
   return { command, args, rawArgs };
 }
-

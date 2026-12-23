@@ -4,3 +4,12 @@ node_modules/
 *.log
 npm-debug.log*
 .DS_Store
+
+# Runtime agent (discord-kei-bot-ai)
+/tmp/
+/workspace/
+/sandbox/
+
+# Repo sumber asli — memiliki .git/remote sendiri; seluruh fiturnya sudah dimerge ke src/.
+# Disimpan lokal sebagai referensi, tidak di-commit sebagai embedded repo/submodule.
+/discord-kei-bot-ai/
