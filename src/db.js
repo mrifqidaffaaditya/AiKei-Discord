@@ -1,8 +1,35 @@
 import mysql from 'mysql2/promise'
 import { CONFIG } from './config.js'
 
+// Dukung DB_PORT terpisah ATAU host:port yang umum di panel/Pterodactyl/NAT
+// (mis. DB_HOST=nat.keidev.my.id:1006). Port eksplisit DB_PORT lebih diutamakan;
+// jika tidak ada, port yang menempel di host dipisah otomatis; fallback 3306.
+function resolveDbEndpoint(rawHost, rawPort) {
+  let host = String(rawHost || '').trim()
+  let embeddedPort
+  const bracket = host.match(/^\[([^\]]+)\]:(\d+)$/) // [ipv6]:port
+  if (bracket) {
+    host = bracket[1]
+    embeddedPort = Number(bracket[2])
+  } else if (!host.startsWith('[') && (host.match(/:/g) || []).length === 1) {
+    const [h, p] = host.split(':')
+    if (/^\d+$/.test((p || '').trim())) {
+      host = h
+      embeddedPort = Number(p.trim())
+    }
+  }
+  const explicit = Number(rawPort)
+  const port = Number.isFinite(explicit) && explicit > 0
+    ? explicit
+    : (Number.isFinite(embeddedPort) && embeddedPort > 0 ? embeddedPort : 3306)
+  return { host, port }
+}
+
+const dbEndpoint = resolveDbEndpoint(CONFIG.db_host, process.env.DB_PORT)
+
 export const db = mysql.createPool({
-  host: CONFIG.db_host,
+  host: dbEndpoint.host,
+  port: dbEndpoint.port,
   user: CONFIG.db_user,
   password: CONFIG.db_password,
   database: CONFIG.db_name,

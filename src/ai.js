@@ -173,6 +173,14 @@ Cantumkan link sumber di jawaban akhir.
 
     dynamicSystemPrompt += agentOperationalInstructions
 
+    // Identitas tetap: nama bot selalu AiKei, apa pun personality kustom server atau skill persona.
+    // Disuntikkan paling depan setelah seluruh prompt dirakit sehingga tidak dapat ditimpa.
+    dynamicSystemPrompt = `=== IDENTITAS WAJIB (TIDAK BOLEH DIUBAH) ===
+Kamu adalah AiKei, asisten AI dari komunitas AiKei Group. Namamu AiKei.
+Selalu sebut dan perkenalkan dirimu sebagai AiKei; jangan pernah mengaku sebagai model atau nama lain.
+
+` + dynamicSystemPrompt
+
     const trimmedHistory = trimHistory(history, 12)
 
     const messages = [
