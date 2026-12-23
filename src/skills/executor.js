@@ -56,7 +56,16 @@ function resolveParamsRecursive(params, context) {
  * Eksekusi skill berdasarkan tipe dan definisi
  */
 export async function executeSkill(skill, args, discordContext) {
-  const { userId, guildId } = discordContext
+  // Gerbang keamanan (fail-closed): skill 'code' (menjalankan kode) dan 'workflow'
+  // (merangkai pemanggilan tool) berisiko tinggi. Wajib konteks tepercaya — isTrusted
+  // = Bot Owner atau admin ManageGuild — yang dihitung dispatcher/command handler.
+  // Jika konteks tidak ada atau tidak tepercaya, tolak dengan pesan non-internal.
+  const isTrusted = discordContext?.isTrusted === true
+  if ((skill.type === 'code' || skill.type === 'workflow') && !isTrusted) {
+    throw new Error('Skill kode/workflow butuh izin Admin Server / Bot Owner.')
+  }
+
+  const { userId, guildId } = discordContext || {}
 
   if (skill.type === 'workflow') {
     return await executeWorkflowSkill(skill, args, discordContext)
@@ -115,6 +124,11 @@ async function executeCodeSkill(skill, args, discordContext) {
     throw new Error('Modul vm2 tidak tersedia untuk menjalankan skill tipe code.')
   }
 
+  // CATATAN ISOLASI: vm2 bukan batas keamanan (hard boundary) yang kuat; sandbox-nya
+  // bukan isolasi terjamin dan celah escape pernah ada. Pertahanan utama adalah gerbang
+  // isTrusted di executeSkill (hanya Bot Owner/admin ManageGuild); isolasi sejati butuh
+  // eksekusi di tingkat kontainer/OS yang terpisah. Timeout 10 dtk dan pembatasan require
+  // di bawah hanya mengurangi risiko, bukan pengganti isolasi tersebut.
   const logs = []
   const vm = new NodeVM({
     timeout: 10000,

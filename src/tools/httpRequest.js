@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { isSafeUrl } from './ssrf.js'
+import { isSafeUrl, safeAxiosOptions } from './ssrf.js'
 
 export const definition = {
   name: 'http_request',
@@ -52,6 +52,7 @@ export async function run(args) {
 
   try {
     const response = await axios({
+      ...safeAxiosOptions,
       method,
       url,
       headers: {

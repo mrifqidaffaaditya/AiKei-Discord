@@ -26,7 +26,14 @@ export const definition = {
   }
 }
 
-export async function run(args) {
+export async function run(args, context) {
+  // Defense-in-depth: file_operation berbahaya (baca/tulis/hapus/daftar direktori).
+  // Dispatcher adalah gerbang utama; sebagai lapisan tambahan, tolak setiap pemanggil
+  // yang tidak secara eksplisit tepercaya (fail-closed).
+  if (context?.isTrusted !== true) {
+    throw new Error('Ditolak: operasi file butuh izin Admin Server / Bot Owner.')
+  }
+
   const op = args.operation
   const relPath = args.filePath
   const content = args.content

@@ -62,6 +62,7 @@ export class GuildVoiceSession {
     this.subscriptions = new Map();
     this.emptyTimer = null;
     this.reconnectAttempts = 0;
+    this.lastKeysExhaustedAlertAt = 0;
 
     this._bindGeminiEvents();
     this._bindPlayerEvents();
@@ -113,6 +114,17 @@ export class GuildVoiceSession {
     this.gemini.on('allKeysExhausted', async ({ retryMs }) => {
       const sec = Math.max(1, Math.ceil(retryMs / 1000));
       logWarn(`Voice:${this.guild.id}`, `All API keys exhausted/cooldown. Auto-retry in ~${sec}s.`);
+
+      // The retry loop emits this every few seconds indefinitely (notably for
+      // revoked/invalid or empty pools). Throttle only the user-facing chime and
+      // transcript notice to at most once per 5 minutes; the reconnect logic in
+      // GeminiLiveManager keeps running and self-heals on key recovery / reload.
+      const now = Date.now();
+      if (now - this.lastKeysExhaustedAlertAt < 5 * 60 * 1000) {
+        return;
+      }
+      this.lastKeysExhaustedAlertAt = now;
+
       this._playLocalBuffer(generateCooldownChime48kStereo());
       await this._sendTranscriptNotice(
         `⚠️ Semua API key Gemini sedang dalam cooldown. Asisten akan aktif kembali otomatis dalam ~${sec} detik.`

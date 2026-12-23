@@ -235,7 +235,8 @@ export class KeyPoolManager {
   }
 
   /**
-   * Earliest remaining cooldown in ms across all non-invalid keys for a model.
+   * Earliest remaining positive cooldown in ms across all non-invalid keys for a model.
+   * Returns null when no non-invalid key has an active positive cooldown.
    * @param {string} [model='default']
    * @returns {number | null}
    */
@@ -246,8 +247,10 @@ export class KeyPoolManager {
     for (const entry of this.entries) {
       if (entry.invalid) continue;
       const until = entry.cooldowns.get(model) || 0;
-      if (until <= now) return 0;
       const rem = until - now;
+      // Ready / expired / no-cooldown keys carry no positive wait; skip them instead
+      // of returning 0, which would mask the smallest active cooldown from another key.
+      if (rem <= 0) continue;
       if (minRemaining === null || rem < minRemaining) {
         minRemaining = rem;
       }

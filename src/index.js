@@ -523,7 +523,7 @@ client.on(Events.MessageCreate, async (msg) => {
         await executeCommand(ctx, command, { rawInput: rawArgs, mode: restArgs[0] });
       } catch (err) {
         console.error(`[Discord] Error handling prefix "${via} ${command}":`, err);
-        await msg.reply(`⚠️ Terjadi kesalahan: ${err.message}`).catch(() => {});
+        await msg.reply(`⚠️ Terjadi kesalahan pada perintah. Detail telah dicatat di log.`).catch(() => {});
       }
       return;
     }
@@ -532,8 +532,10 @@ client.on(Events.MessageCreate, async (msg) => {
     const guildId = isDM ? `dm_${msg.author.id}` : msg.guild.id;
     const userId = msg.author.id;
     const isBotAdmin = CONFIG.adminIds.includes(userId);
+    const isServerAdmin = !isDM && !!msg.member?.permissions.has(PermissionFlagsBits.ManageGuild);
+    const isTrusted = isBotAdmin || isServerAdmin;
     try {
-      const newDebugMode = await handleLegacyCommand(msg, fullArgs, { guildId, userId, isBotAdmin, debug: debugMode });
+      const newDebugMode = await handleLegacyCommand(msg, fullArgs, { guildId, userId, isDM, isBotAdmin, isServerAdmin, isTrusted, debug: debugMode });
       if (typeof newDebugMode === 'boolean') debugMode = newDebugMode;
     } catch (err) {
       console.error('[MessageCreate] agent command error:', err);
@@ -547,6 +549,9 @@ client.on(Events.MessageCreate, async (msg) => {
   const userId = msg.author.id;
   const userTag = isDM ? msg.author.username : (msg.member?.displayName || msg.author.displayName || msg.author.username);
   const isBotAdmin = CONFIG.adminIds.includes(userId);
+  const isServerAdmin = !isDM && !!msg.member?.permissions.has(PermissionFlagsBits.ManageGuild);
+  const isTrusted = isBotAdmin || isServerAdmin;
+  const trust = { userId, guildId, isDM, isBotAdmin, isServerAdmin, isTrusted };
   const isMentioned = msg.mentions.users.has(client.user.id);
 
   let isSetupChannel = false;
@@ -726,6 +731,7 @@ client.on(Events.MessageCreate, async (msg) => {
         debug: debugMode,
         userId,
         guildId,
+        trust,
         onIteration,
         onToolStart,
         onToolEnd,
@@ -837,12 +843,22 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await interaction.deferUpdate();
 
       try {
-        const [rows] = await db.query('SELECT * FROM skill_suggestions WHERE id = ?', [suggestionId]);
+        // Scope SELECT by guild_id: saran dari server lain tidak boleh terbaca.
+        const [rows] = await db.query(
+          'SELECT * FROM skill_suggestions WHERE id = ? AND guild_id = ?',
+          [suggestionId, interaction.guildId]
+        );
         if (rows.length === 0) {
           return interaction.followUp({ content: '❌ Rekomendasi skill tidak ditemukan.', flags: MessageFlags.Ephemeral });
         }
 
         const suggestion = rows[0];
+
+        // Defense-in-depth: pastikan saran benar-benar milik server ini.
+        if (String(suggestion.guild_id) !== String(interaction.guildId)) {
+          return interaction.followUp({ content: '⛔ Rekomendasi ini tidak valid untuk server ini.', flags: MessageFlags.Ephemeral });
+        }
+
         if (suggestion.status !== 'pending') {
           return interaction.followUp({ content: `⚠️ Rekomendasi ini sudah diproses (${suggestion.status}).`, flags: MessageFlags.Ephemeral });
         }
@@ -854,14 +870,20 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         if (isAccept) {
           await createSkill(suggestion.guild_id, interaction.user.id, skillData);
-          await db.query("UPDATE skill_suggestions SET status = 'accepted' WHERE id = ?", [suggestionId]);
+          await db.query(
+            "UPDATE skill_suggestions SET status = 'accepted' WHERE id = ? AND guild_id = ?",
+            [suggestionId, interaction.guildId]
+          );
           await interaction.editReply({
             content: `✅ Skill \`${skillData.name}\` telah berhasil dibuat secara otomatis!`,
             embeds: [],
             components: [],
           });
         } else {
-          await db.query("UPDATE skill_suggestions SET status = 'rejected' WHERE id = ?", [suggestionId]);
+          await db.query(
+            "UPDATE skill_suggestions SET status = 'rejected' WHERE id = ? AND guild_id = ?",
+            [suggestionId, interaction.guildId]
+          );
           await interaction.editReply({
             content: '❌ Rekomendasi skill diabaikan.',
             embeds: [],
@@ -870,7 +892,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
       } catch (err) {
         console.error('Error handling suggestion button:', err);
-        await interaction.followUp({ content: `❌ Gagal memproses: ${err.message}`, flags: MessageFlags.Ephemeral });
+        await interaction.followUp({ content: '❌ Gagal memproses rekomendasi skill ini.', flags: MessageFlags.Ephemeral });
       }
       return;
     }
@@ -912,7 +934,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       });
     } catch (err) {
       console.error(`[Discord] Error handling /${commandName}:`, err);
-      const emsg = `⚠️ Terjadi kesalahan: ${err.message}`;
+      const emsg = `⚠️ Terjadi kesalahan pada perintah. Detail telah dicatat di log.`;
       if (interaction.deferred || interaction.replied) {
         await interaction.editReply(emsg).catch(() => {});
       } else {
@@ -927,10 +949,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
   const guildId = isDM ? `dm_${interaction.user.id}` : interaction.guildId;
   const userId = interaction.user.id;
   const isBotAdmin = CONFIG.adminIds.includes(userId);
+  const isServerAdmin = !isDM && !!interaction.member?.permissions.has(PermissionFlagsBits.ManageGuild);
+  const isTrusted = isBotAdmin || isServerAdmin;
 
   console.log(`[Interaction] /${commandName} by ${interaction.user.tag}`);
   try {
-    const newDebugMode = await handleInteraction(interaction, { guildId, userId, isBotAdmin, debug: debugMode });
+    const newDebugMode = await handleInteraction(interaction, { guildId, userId, isDM, isBotAdmin, isServerAdmin, isTrusted, debug: debugMode });
     if (typeof newDebugMode === 'boolean') debugMode = newDebugMode;
   } catch (err) {
     console.error(`[Interaction] Error /${commandName}:`, err);

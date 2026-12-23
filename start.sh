@@ -11,11 +11,18 @@ echo -e "${GREEN}=== Memulai Inisialisasi Kei Agent Bot ===${NC}"
 # Load berkas .env lokal jika tersedia agar nilainya terbaca oleh shell script ini
 if [ -f .env ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-        # Lewati komentar dan baris kosong
-        [[ "$line" =~ ^#.*$ ]] && continue
-        [[ -z "$line" ]] && continue
-        # Export variabel ke shell environment
-        eval "export $line" 2>/dev/null || export "$line"
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+        if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            if [[ ${#val} -ge 2 && ( ( "${val:0:1}" = '"' && "${val: -1}" = '"' ) || ( "${val:0:1}" = "'" && "${val: -1}" = "'" ) ) ]]; then
+                val="${val:1:${#val}-2}"
+            fi
+            export "$key=$val"
+        else
+            echo "[Config] skipping invalid .env line" >&2
+        fi
     done < .env
 fi
 
@@ -143,12 +150,12 @@ sync_env_var() {
     local var_value="${!var_name}"
     if [ -n "$var_value" ]; then
         echo -e "${GREEN}[Config] Sinkronisasi $var_name dari system environment...${NC}"
-        # Gunakan separator "|" untuk sed agar aman jika nilai mengandung karakter khusus atau "/"
-        if grep -q "^$var_name=" .env; then
-            sed -i "s|^$var_name=.*|$var_name=$var_value|" .env
-        else
-            echo "$var_name=$var_value" >> .env
-        fi
+        local tmp
+        tmp=$(mktemp)
+        grep -v "^${var_name}=" .env > "$tmp" || true
+        printf '%s=%s\n' "$var_name" "$var_value" >> "$tmp"
+        cat "$tmp" > .env
+        rm -f "$tmp"
     fi
 }
 

@@ -11,10 +11,8 @@ export async function checkRateLimit(userId, guildId, toolName) {
     return true
   }
 
-  const limit = CONFIG.tools.rateLimits[toolName]
-  if (limit === undefined || limit === null) {
-    return true // Tidak ada batasan
-  }
+  // Tool tanpa konfigurasi (mcp/custom) tetap dibatasi default per jam, bukan infinite.
+  const limit = CONFIG.tools.rateLimits[toolName] ?? 120
 
   const [rows] = await db.query(
     `SELECT COUNT(*) as count FROM tool_usage 
@@ -22,6 +20,7 @@ export async function checkRateLimit(userId, guildId, toolName) {
     [userId, toolName]
   )
 
+  // Catatan: kuota per jam ini non-atomik (check-then-act vs recordToolUsage); burst paralel bisa sedikit melampaui batas.
   const count = rows[0]?.count || 0
   return count < limit
 }

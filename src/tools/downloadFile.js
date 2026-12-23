@@ -3,7 +3,7 @@ import fs from 'fs'
 import path from 'path'
 import mime from 'mime-types'
 import { CONFIG } from '../config.js'
-import { isSafeUrl } from './ssrf.js'
+import { isSafeUrl, safeAxiosOptions } from './ssrf.js'
 
 /**
  * Sanitasi nama file dari sumber tak tepercaya (header Content-Disposition, URL, argumen AI):
@@ -54,6 +54,7 @@ export async function run(args) {
     }
 
     const response = await axios.get(url, {
+      ...safeAxiosOptions,
       responseType: 'stream',
       timeout: 30000,
       headers: {

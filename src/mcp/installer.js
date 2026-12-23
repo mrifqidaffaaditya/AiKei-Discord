@@ -9,6 +9,74 @@ const clientAi = new OpenAI({
 })
 
 /**
+ * Memvalidasi bentuk konfigurasi server MCP sebelum disimpan/dipakai.
+ * Hanya pemeriksaan tipe & bentuk data — tidak mengeksekusi perintah apa pun.
+ * Melempar Error dengan pesan jelas jika konfigurasi jelas salah bentuk.
+ *
+ * Catatan: ini adalah penjaga bentuk data, bukan batas keamanan utama.
+ * Pemilik bot tetap dapat menulis env/forwardEnv eksplisit di mcp_servers.json.
+ */
+export function validateServerConfig(config) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('Konfigurasi server MCP harus berupa objek JSON.')
+  }
+
+  // name: string tidak kosong
+  if (typeof config.name !== 'string' || !config.name.trim()) {
+    throw new Error("Field 'name' wajib berupa string tidak kosong.")
+  }
+
+  // type: jika ada, harus salah satu tipe yang didukung
+  if (config.type !== undefined && config.type !== 'stdio' && config.type !== 'sse') {
+    throw new Error(`Field 'type' tidak didukung: "${config.type}". Gunakan "stdio" atau "sse".`)
+  }
+
+  // enabled: jika ada, harus boolean (tolak string "true", angka, null, dll.)
+  if (config.enabled !== undefined && typeof config.enabled !== 'boolean') {
+    throw new Error("Field 'enabled' harus berupa boolean (true/false).")
+  }
+
+  // env: jika ada, harus objek peta kunci-nilai (bukan array/primitif)
+  if (config.env !== undefined && config.env !== null) {
+    if (typeof config.env !== 'object' || Array.isArray(config.env)) {
+      throw new Error("Field 'env' harus berupa objek peta kunci-nilai.")
+    }
+  }
+
+  // forwardEnv: jika ada, harus array berisi nama variabel string tidak kosong
+  if (config.forwardEnv !== undefined && config.forwardEnv !== null) {
+    const fwd = config.forwardEnv
+    if (!Array.isArray(fwd) || fwd.some(v => typeof v !== 'string' || !v.trim())) {
+      throw new Error("Field 'forwardEnv' harus berupa array berisi nama variabel string.")
+    }
+  }
+
+  if (config.type === 'sse') {
+    // Server SSE membutuhkan url string; command/args tidak dipakai.
+    if (typeof config.url !== 'string' || !config.url.trim()) {
+      throw new Error("Server bertipe 'sse' wajib memiliki field 'url' berupa string.")
+    }
+    if (config.headers !== undefined && config.headers !== null) {
+      if (typeof config.headers !== 'object' || Array.isArray(config.headers)) {
+        throw new Error("Field 'headers' harus berupa objek peta kunci-nilai.")
+      }
+    }
+  } else {
+    // stdio (default): command string tidak kosong; args array of string.
+    if (typeof config.command !== 'string' || !config.command.trim()) {
+      throw new Error("Server bertipe 'stdio' wajib memiliki field 'command' berupa string tidak kosong.")
+    }
+    if (config.args !== undefined && config.args !== null) {
+      if (!Array.isArray(config.args) || config.args.some(a => typeof a !== 'string')) {
+        throw new Error("Field 'args' harus berupa array berisi string.")
+      }
+    }
+  }
+
+  return true
+}
+
+/**
  * Menganalisis string input instalasi MCP dan menyusun konfigurasi JSON
  */
 export async function parseMcpInstallation(inputString) {
@@ -40,7 +108,9 @@ Jika berupa sse, ubah type ke "sse" dan sesuaikan struktur url.`
     if (jsonStr.startsWith('```')) jsonStr = jsonStr.slice(3)
     if (jsonStr.endsWith('```')) jsonStr = jsonStr.slice(0, -3)
 
-    return JSON.parse(jsonStr.trim())
+    const parsed = JSON.parse(jsonStr.trim())
+    validateServerConfig(parsed)
+    return parsed
   } catch (error) {
     console.error('[mcp-installer] Gagal menganalisis input:', error.message)
     throw new Error(`Gagal memparsing input instalasi MCP: ${error.message}`)
@@ -51,6 +121,9 @@ Jika berupa sse, ubah type ke "sse" dan sesuaikan struktur url.`
  * Menyimpan konfigurasi server baru ke mcp_servers.json
  */
 export async function addMcpServerConfig(serverConfig) {
+  // Tolak konfigurasi salah bentuk sebelum menyentuh file konfigurasi.
+  validateServerConfig(serverConfig)
+
   const filePath = path.resolve('mcp_servers.json')
   let data = { servers: [] }
 

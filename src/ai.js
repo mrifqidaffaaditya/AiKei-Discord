@@ -80,8 +80,20 @@ export async function generateReply({
   guildId,
   onIteration,
   onToolStart,
-  onToolEnd
+  onToolEnd,
+  trust
 }) {
+  // Konteks keamanan/trust untuk eksekusi builtin tool, MCP, dan skill.
+  // Mendukung objek `trust` tunggal maupun field terpisah (userId, guildId, ...).
+  const context = {
+    userId: trust?.userId ?? userId,
+    guildId: trust?.guildId ?? guildId,
+    isDM: trust?.isDM ?? false,
+    isBotAdmin: trust?.isBotAdmin ?? false,
+    isServerAdmin: trust?.isServerAdmin ?? false,
+    isTrusted: trust?.isTrusted ?? false
+  }
+
   try {
     // Normalisasi userInput: bisa berupa string atau array (vision)
     // userInputText = teks bersih untuk operasi yang butuh string
@@ -249,21 +261,31 @@ Cantumkan link sumber di jawaban akhir.
         const toolStartTime = Date.now()
         try {
           if (toolName.startsWith('mcp__')) {
-            // Eksekusi tool MCP
+            // Tool MCP hanya untuk trusted (Admin Server / Bot Owner).
+            if (context.isTrusted !== true) {
+              throw new Error('Ditolak: tool MCP ini butuh izin Admin Server / Bot Owner.')
+            }
+            // Eksekusi tool MCP. Context diteruskan sebagai arg tambahan
+            // (signature lama: executeMcpTool(serverName, toolName, args)).
             const parts = toolName.split('__')
             const serverName = parts[1]
             const mcpToolName = parts[2]
-            toolResult = await executeMcpTool(serverName, mcpToolName, args)
+            toolResult = await executeMcpTool(serverName, mcpToolName, args, context)
           } else if (BUILTIN_TOOLS[toolName]) {
             // Eksekusi tool built-in
-            toolResult = await executeBuiltinTool(toolName, args, { userId, guildId })
+            toolResult = await executeBuiltinTool(toolName, args, context)
           } else {
             // Eksekusi custom skill tool
             const skill = matchedSkills.find(s => s.name === toolName)
             if (!skill) {
               throw new Error(`Tool/Skill "${toolName}" tidak ditemukan.`)
             }
-            toolResult = await executeSkill(skill, args, { userId, guildId })
+            // Skill berisi kode/workflow/MCP hanya untuk trusted.
+            // Defense-in-depth: executor leaf juga memeriksa izin yang sama.
+            if (['workflow', 'code', 'mcp_wrapper'].includes(skill.type) && context.isTrusted !== true) {
+              throw new Error('Ditolak: skill ini butuh izin Admin Server / Bot Owner.')
+            }
+            toolResult = await executeSkill(skill, args, context)
             await incrementSkillUsage(skill.id)
           }
 
@@ -292,13 +314,21 @@ Cantumkan link sumber di jawaban akhir.
           }
         } catch (error) {
           const duration = Date.now() - toolStartTime
-          // Log panggilan tool gagal
-          console.error(`[TOOL_CALL][ERROR] Tool: ${toolName} | Error: ${error.message}`)
-          toolResult = { error: error.message }
+          // Detail lengkap (termasuk stack) hanya dicatat di sisi server.
+          console.error(`[TOOL_CALL][ERROR] Tool: ${toolName} | Error:`, error)
+          const rawMessage = error?.message || String(error)
+          // Pesan penolakan izin sudah singkat dan non-internal; teruskan agar
+          // model dapat menyampaikan alasan penolakan ke user. Error lain
+          // (path absolut, detail DB/axios, stack) diganti label generik.
+          const isTrustedDenial = /Ditolak|Butuh izin|Admin Server \/ Bot Owner/i.test(rawMessage)
+          const safeMessage = isTrustedDenial
+            ? rawMessage
+            : `Tool gagal dijalankan (${error?.name || 'Error'}).`
+          toolResult = { error: safeMessage }
 
           // Callback: tool selesai dengan error
           if (onToolEnd) {
-            await onToolEnd(toolName, { success: false, duration, error: error.message })
+            await onToolEnd(toolName, { success: false, duration, error: safeMessage })
           }
         }
 

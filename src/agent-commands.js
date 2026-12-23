@@ -217,9 +217,14 @@ export async function handleLegacyCommand(msg, args, ctx) {
       if (!skill) return msg.reply(`❌ Skill \`${name}\` tidak ditemukan atau nonaktif.`)
       if (!skill.enabled) return msg.reply(`❌ Skill \`${name}\` sedang dinonaktifkan.`)
 
+      const isTrusted = isBotAdmin || serverAdmin
+      if (['code', 'workflow', 'mcp_wrapper'].includes(skill.type) && !isTrusted) {
+        return msg.reply("⛔ Menjalankan skill kode/workflow butuh izin Admin Server atau Bot Owner.")
+      }
+
       const progress = await msg.reply(`⏳ Menjalankan skill \`${name}\`...`)
       try {
-        const result = await executeSkill(skill, { input: inputVal }, { userId, guildId })
+        const result = await executeSkill(skill, { input: inputVal }, { userId, guildId, isBotAdmin, isServerAdmin: serverAdmin, isTrusted })
         await incrementSkillUsage(skill.id)
         return progress.edit(typeof result === 'object' ? JSON.stringify(result, null, 2) : String(result))
       } catch (err) {
@@ -547,14 +552,20 @@ export async function handleInteraction(interaction, ctx) {
     if (commandName === "skill-run") {
       const name = interaction.options.getString('name')
       const inputVal = interaction.options.getString('input') || ''
-      await interaction.deferReply()
 
       const skill = await getSkillByName(guildId, name)
-      if (!skill) return interaction.editReply({ content: `❌ Skill \`${name}\` tidak ditemukan.` })
-      if (!skill.enabled) return interaction.editReply({ content: `❌ Skill \`${name}\` sedang dinonaktifkan.` })
+      if (!skill) return interaction.reply({ content: `❌ Skill \`${name}\` tidak ditemukan.` })
+      if (!skill.enabled) return interaction.reply({ content: `❌ Skill \`${name}\` sedang dinonaktifkan.` })
+
+      const isTrusted = isBotAdmin || serverAdmin
+      if (['code', 'workflow', 'mcp_wrapper'].includes(skill.type) && !isTrusted) {
+        return interaction.reply({ content: "⛔ Menjalankan skill kode/workflow butuh izin Admin Server atau Bot Owner.", flags: MessageFlags.Ephemeral })
+      }
+
+      await interaction.deferReply()
 
       try {
-        const result = await executeSkill(skill, { input: inputVal }, { userId, guildId })
+        const result = await executeSkill(skill, { input: inputVal }, { userId, guildId, isBotAdmin, isServerAdmin: serverAdmin, isTrusted })
         await incrementSkillUsage(skill.id)
         
         let replyText = typeof result === 'object' ? JSON.stringify(result, null, 2) : String(result)

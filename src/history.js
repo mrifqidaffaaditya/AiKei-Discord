@@ -7,6 +7,10 @@ const LIMIT = CONFIG.ai.historyLimit
 // userTag digunakan untuk menandai siapa yang bicara di log.
 
 export async function addHistory(guildId, role, content, userTag = null) {
+  // Defense-in-depth: hanya izinkan peran percakapan standar; nilai tak dikenal dipaksa ke 'user'.
+  if (!['user', 'assistant', 'system'].includes(role)) {
+    role = 'user'
+  }
   await db.query(
     `INSERT INTO histories (guild_id, role, content, user_tag)
      VALUES (?, ?, ?, ?)`,

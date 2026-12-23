@@ -167,10 +167,10 @@ export const CONFIG = {
   db_name: process.env.DB_NAME,
 
   // (Opsional/Fallback) Channel yang dikelola via !ai setup / /setup disimpan di database.
-  allowedChannels: process.env.ALLOWED_CHANNELS ? process.env.ALLOWED_CHANNELS.split(',') : [],
+  allowedChannels: process.env.ALLOWED_CHANNELS ? process.env.ALLOWED_CHANNELS.split(',').map((s) => s.trim()).filter(Boolean) : [],
 
   // Bot Owner IDs — untuk fitur debug & MCP, bukan admin server.
-  adminIds: process.env.ADMIN_IDS ? process.env.ADMIN_IDS.split(',') : [],
+  adminIds: process.env.ADMIN_IDS ? process.env.ADMIN_IDS.split(',').map((s) => s.trim()).filter(Boolean) : [],
 
   ai: {
     model: process.env.OPENAI_MODEL || 'MiniMax-M2.7-highspeed',
@@ -196,7 +196,7 @@ export const CONFIG = {
       run_code: parseInt(process.env.RATE_LIMIT_RUN_CODE || '10'),
       http_request: parseInt(process.env.RATE_LIMIT_HTTP_REQUEST || '15'),
     },
-    disabledToolsGlobal: process.env.DISABLED_TOOLS_GLOBAL ? process.env.DISABLED_TOOLS_GLOBAL.split(',') : [],
+    disabledToolsGlobal: process.env.DISABLED_TOOLS_GLOBAL ? process.env.DISABLED_TOOLS_GLOBAL.split(',').map((s) => s.trim()).filter(Boolean) : [],
   },
 
   agent: {

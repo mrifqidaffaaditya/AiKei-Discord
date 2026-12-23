@@ -5,6 +5,44 @@ import path from 'path'
 import fs from 'fs'
 
 /**
+ * Kunci lingkungan dasar yang aman diwariskan ke proses MCP anak.
+ * Berisi path/konfigurasi sistem yang non-rahasia; tidak pernah berisi token,
+ * password, API key, atau daftar admin milik bot.
+ */
+const BASE_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'LC_ALL',
+  'NODE_PATH',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'PLAYWRIGHT_BROWSERS_PATH',
+  'CHROME_EXECUTABLE_PATH',
+  'PLAYWRIGHT_REMOTE_URL'
+]
+
+/**
+ * Rahasia inti bot yang TIDAK BOLEH diteruskan melalui daftar `forwardEnv`
+ * generik. Variabel ini hanya sampai ke proses anak jika pemilik server
+ * secara eksplisit memetakannya melalui objek `env` milik server tersebut
+ * di mcp_servers.json, misalnya:
+ *   "env": { "DISCORD_TOKEN": "${DISCORD_TOKEN}" }
+ * GITHUB_TOKEN tidak termasuk dalam set ini karena adalah token ekosistem
+ * MCP pihak ketiga yang dapat di-forward eksplisit via `forwardEnv`.
+ */
+const PROTECTED_ENV_KEYS = new Set([
+  'DISCORD_TOKEN',
+  'DB_PASSWORD',
+  'OPENAI_API_KEY',
+  'ADMIN_IDS'
+])
+
+/**
  * Membuat dan menghubungkan client MCP baru
  */
 export async function createMcpClient(serverConfig) {
@@ -32,8 +70,15 @@ export async function createMcpClient(serverConfig) {
       return resolved
     })
 
-    // Gabung environment variables
-    const mcpEnv = { ...process.env }
+    // Bangun environment anak dari allowlist dasar, BUKAN menurunkan seluruh
+    // process.env. Rahasia bot (DISCORD_TOKEN, DB_PASSWORD, OPENAI_API_KEY,
+    // ADMIN_IDS, GITHUB_TOKEN, dll.) tidak ikut secara default.
+    const mcpEnv = {}
+    for (const key of BASE_ENV_KEYS) {
+      if (process.env[key] !== undefined) {
+        mcpEnv[key] = process.env[key]
+      }
+    }
 
     // Pastikan HOME di-set untuk ekspansi path di Python
     if (!mcpEnv.HOME) {
@@ -72,9 +117,35 @@ export async function createMcpClient(serverConfig) {
       mcpEnv.PYTHONPATH = newPythonPath
     }
 
-    if (serverConfig.env) {
-      for (const [key, val] of Object.entries(serverConfig.env)) {
-        mcpEnv[key] = typeof val === 'string' ? val.replace(/\${([^}]+)}/g, (match, varName) => process.env[varName] || '') : String(val)
+    // Environment eksplisit milik server ini (dari mcp_servers.json).
+    // Ini adalah jalur opt-in utama: pemilik dapat memetakan variabel apa pun,
+    // termasuk rahasia seperti GITHUB_TOKEN, secara sadar per server. Nilai
+    // "${VAR}" dibaca dari process.env induk hanya untuk placeholder yang
+    // disebut secara eksplisit di entri env server ini.
+    const serverEnv = serverConfig.env
+    if (serverEnv && typeof serverEnv === 'object' && !Array.isArray(serverEnv)) {
+      for (const [key, val] of Object.entries(serverEnv)) {
+        mcpEnv[key] = typeof val === 'string'
+          ? val.replace(/\${([^}]+)}/g, (match, varName) => process.env[varName] || '')
+          : String(val)
+      }
+    }
+
+    // Jalur opt-in tambahan: daftar nama variabel induk yang boleh diteruskan
+    // apa adanya, contoh: "forwardEnv": ["GITHUB_TOKEN"]. Rahasia inti bot
+    // (DISCORD_TOKEN, DB_PASSWORD, OPENAI_API_KEY, ADMIN_IDS) tidak dapat
+    // diteruskan lewat daftar generik ini; gunakan pemetaan `env` eksplisit
+    // per server untuk variabel tersebut.
+    if (Array.isArray(serverConfig.forwardEnv)) {
+      for (const varName of serverConfig.forwardEnv) {
+        if (typeof varName !== 'string' || !varName) continue
+        if (PROTECTED_ENV_KEYS.has(varName)) {
+          console.warn(`[MCP][${serverConfig.name}] forwardEnv: "${varName}" diblokir; gunakan pemetaan env eksplisit untuk server ini.`)
+          continue
+        }
+        if (mcpEnv[varName] === undefined && process.env[varName] !== undefined) {
+          mcpEnv[varName] = process.env[varName]
+        }
       }
     }
 
@@ -85,9 +156,8 @@ export async function createMcpClient(serverConfig) {
     }
 
     console.log(`[MCP][${serverConfig.name}] Spawning: "${command}" with args: ${JSON.stringify(resolvedArgs)}`)
-    console.log(`[MCP][${serverConfig.name}] Environment - PYTHONPATH: "${mcpEnv.PYTHONPATH}"`)
-    console.log(`[MCP][${serverConfig.name}] Environment - HOME: "${mcpEnv.HOME}"`)
-    console.log(`[MCP][${serverConfig.name}] Environment - PATH: "${mcpEnv.PATH}"`)
+    // Jangan pernah mencetak nilai environment; cukup jumlah kunci yang diizinkan.
+    console.log(`[MCP][${serverConfig.name}] Environment anak dibangun dari allowlist (${Object.keys(mcpEnv).length} variabel).`)
 
     transport = new StdioClientTransport({
       command,

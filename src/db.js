@@ -8,7 +8,11 @@ export const db = mysql.createPool({
   database: CONFIG.db_name,
   waitForConnections: true,
   connectionLimit: 10,
-  queueLimit: 0
+  queueLimit: 0,
+  // TLS opsional untuk host DB remote; default mati (localhost). Aktifkan dengan DB_SSL=true.
+  ...(process.env.DB_SSL === 'true'
+    ? { ssl: { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false' } }
+    : {})
 })
 
 export async function initDb() {
@@ -29,7 +33,9 @@ export async function initDb() {
   // Migrasi: tambah kolom user_tag jika belum ada (untuk database lama)
   await db.query(`
     ALTER TABLE histories ADD COLUMN IF NOT EXISTS user_tag VARCHAR(100) DEFAULT NULL
-  `).catch(() => {})
+  `).catch((err) => {
+    console.warn('[db] migration note:', err?.code || err?.message)
+  })
 
   // Migrasi: drop old index, add new one (ignore errors if already done)
   await db.query(`ALTER TABLE histories DROP INDEX idx_guild_user`).catch(() => {})
@@ -64,7 +70,9 @@ export async function initDb() {
   // Tambahkan kolom allow_clear jika belum ada (untuk database lama)
   await db.query(`
     ALTER TABLE server_configs ADD COLUMN IF NOT EXISTS allow_clear BOOLEAN DEFAULT TRUE
-  `).catch(() => {})
+  `).catch((err) => {
+    console.warn('[db] migration note:', err?.code || err?.message)
+  })
 
   // Tool usage tracking & rate limiting
   await db.query(`

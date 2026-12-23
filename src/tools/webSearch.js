@@ -1,7 +1,7 @@
 import axios from 'axios'
 import * as cheerio from 'cheerio'
 import { CONFIG } from '../config.js'
-import { isSafeUrl } from './ssrf.js'
+import { isSafeUrl, safeAxiosOptions } from './ssrf.js'
 
 export const definition = {
   name: 'web_search',
@@ -47,6 +47,7 @@ async function fetchPageContent(url, maxChars = 6000) {
     if (!(await isSafeUrl(url))) return null
 
     const response = await axios.get(url, {
+      ...safeAxiosOptions,
       timeout: 12000,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -163,6 +164,7 @@ async function searchDDG(query, numResults) {
   try {
     const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`
     const response = await axios.get(url, {
+      ...safeAxiosOptions,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
       },

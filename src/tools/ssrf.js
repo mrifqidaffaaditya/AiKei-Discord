@@ -1,5 +1,24 @@
 import dns from 'dns/promises'
+import dnsCb from 'dns'
+import http from 'http'
+import https from 'https'
 import { isIP, isIPv4, isIPv6 } from 'is-ip'
+
+/**
+ * Kebijakan nama host yang diblokir tanpa perlu DNS: localhost/loopback dan
+ * domain lokal (.local/.internal). Diekstrak agar dipakai ulang oleh isSafeUrl
+ * maupun validator redirect yang sinkron. Perilaku sama dengan cek lama.
+ */
+function isBlockedHostname(hostname) {
+  const h = String(hostname || '').toLowerCase()
+  if (h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1') {
+    return true
+  }
+  if (h.endsWith('.local') || h.endsWith('.internal')) {
+    return true
+  }
+  return false
+}
 
 /**
  * Validasi apakah URL aman untuk diakses (mencegah SSRF)
@@ -9,11 +28,8 @@ export async function isSafeUrl(urlString) {
     const parsed = new URL(urlString)
     const hostname = parsed.hostname.toLowerCase()
 
-    // Blokir localhost dan loopback secara eksplisit
-    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1') {
-      return false
-    }
-    if (hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+    // Blokir localhost, loopback, dan domain lokal secara eksplisit
+    if (isBlockedHostname(hostname)) {
       return false
     }
 
@@ -95,4 +111,190 @@ export function isSafeIp(ip) {
   }
 
   return false
+}
+
+/**
+ * Custom DNS lookup untuk agent HTTP(S).
+ *
+ * Resolve nama host menggunakan resolver asli, lalu validasi SETIAP alamat
+ * hasil resolusi dengan isSafeIp sebelum socket dibuka. Alamat yang divalidasi
+ * adalah alamat yang dikembalikan ke net.connect (tidak ada resolusi DNS kedua),
+ * sehingga menutup celah DNS rebinding / TOCTOU antara isSafeUrl dan koneksi
+ * axios, dan memastikan setiap hop redirect yang membuka koneksi baru
+ * divalidasi pada IP tujuan akhirnya.
+ *
+ * Mengikuti kontrak dns.lookup(hostname, [options], callback) milik Node.
+ * Catatan: untuk host berupa IP literal, net biasanya mem-bypass lookup dan
+ * terhubung langsung; pemblokiran IP literal privat ditangani oleh pra-cekal
+ * isSafeUrl di tiap tool dan oleh validateRedirect pada redirect. Fungsi ini
+ * tetap memvalidasi literal jika dipanggil langsung (mis. jalur http2).
+ */
+export function safeLookup(hostname, options, callback) {
+  // Dukung signature lama: lookup(hostname, callback) dan lookup(hostname, family, callback).
+  if (typeof options === 'function') {
+    callback = options
+    options = {}
+  } else if (typeof options === 'number') {
+    options = { family: options }
+  } else if (!options || typeof options !== 'object') {
+    options = {}
+  }
+
+  if (typeof callback !== 'function') {
+    throw new TypeError('safeLookup: callback harus berupa fungsi')
+  }
+
+  // IP literal: tidak ada DNS — validasi langsung.
+  if (isIP(hostname)) {
+    if (!isSafeIp(hostname)) {
+      const err = new Error(`SSRF diblokir: alamat ${hostname} bersifat privat/loopback/metadata.`)
+      err.code = 'ERR_SSRF_BLOCKED'
+      return callback(err)
+    }
+    const family = isIPv6(hostname) ? 6 : 4
+    if (options.all) return callback(null, [{ address: hostname, family }])
+    return callback(null, hostname, family)
+  }
+
+  const onResolved = (err, address, family) => {
+    if (err) return callback(err)
+
+    // Mode all:true — address adalah array {address, family}.
+    if (options.all) {
+      const list = Array.isArray(address) ? address : [address]
+      for (const entry of list) {
+        const addr = entry && typeof entry === 'object' ? entry.address : entry
+        if (!isSafeIp(addr)) {
+          const blocked = new Error(
+            `SSRF diblokir: host "${hostname}" resolve ke alamat privat/terblokir (${addr}).`
+          )
+          blocked.code = 'ERR_SSRF_BLOCKED'
+          return callback(blocked)
+        }
+      }
+      return callback(null, address)
+    }
+
+    // Mode tunggal — address adalah string IP.
+    if (!isSafeIp(address)) {
+      const blocked = new Error(
+        `SSRF diblokir: host "${hostname}" resolve ke alamat privat/terblokir (${address}).`
+      )
+      blocked.code = 'ERR_SSRF_BLOCKED'
+      return callback(blocked)
+    }
+    return callback(null, address, family)
+  }
+
+  // Delegasikan resolusi ke resolver asli dengan opsi yang sama (hints, family,
+  // verbatim, all, dan urutan tetap seperti perilaku default dns.lookup), lalu
+  // validasi hasilnya sebelum diteruskan ke callback koneksi.
+  return dnsCb.lookup(hostname, options, onResolved)
+}
+
+/**
+ * Ambil URL absolut tujuan hop redirect berikutnya dari objek options
+ * axios / follow-redirects. follow-redirects menaruh URL hasil resolve di
+ * options.href (dipakai juga secara internal oleh axios: new URL(redirectOptions.href)).
+ */
+function nextRedirectUrl(options) {
+  if (options && typeof options === 'object') {
+    if (typeof options.href === 'string' && options.href) return options.href
+    try {
+      const protocol = options.protocol || 'http:'
+      const host = options.hostname || options.host
+      if (host) {
+        const port = options.port ? `:${options.port}` : ''
+        const urlPath = options.path || '/'
+        return `${protocol}//${host}${port}${urlPath}`
+      }
+    } catch {
+      /* jatuh ke null di bawah */
+    }
+  }
+  return null
+}
+
+/**
+ * Validator sinkron untuk axios `beforeRedirect`. Melempar error
+ * (ERR_SSRF_BLOCKED) untuk membatalkan redirect ke tujuan tidak aman.
+ *
+ * PENTING: follow-redirects memanggil beforeRedirect secara sinkron dan TIDAK
+ * menunggu promise yang dikembalikan (follow-redirects/index.js:
+ * `beforeRedirect(this._options, responseDetails, requestDetails)` tanpa await).
+ * Membuat fungsi ini async / me-return promise yang reject TIDAK akan
+ * membatalkan redirect — karena itu fungsi ini sengaja sinkron. Validasi IP
+ * berbasis DNS untuk target hostname tetap dilakukan oleh safeLookup pada
+ * agent tepat saat socket hop tujuan dibuka, sehingga redirect ke hostname
+ * internal dan DNS rebinding tetap tertutup. Fungsi ini menutup skema
+ * berbahaya, nama host lokal (.local/.internal/localhost), dan IP literal
+ * privat pada setiap hop redirect.
+ */
+export function validateRedirect(options, responseDetails) {
+  const rawUrl = nextRedirectUrl(options)
+
+  const makeError = (reason) => {
+    const err = new Error(
+      `SSRF diblokir: redirect ke tujuan tidak aman (${reason})` +
+      (rawUrl ? `: ${rawUrl}` : '')
+    )
+    err.code = 'ERR_SSRF_BLOCKED'
+    return err
+  }
+
+  // Fail-closed: tanpa URL tujuan yang jelas, jangan lanjutkan redirect.
+  if (!rawUrl) {
+    throw makeError('URL tujuan redirect tidak dapat ditentukan')
+  }
+
+  let parsed
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw makeError('URL tidak valid')
+  }
+
+  // Hanya izinkan http/https (blokir file:, gopher:, ftp:, data:, dll).
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw makeError(`skema ${parsed.protocol || 'tidak ada'} tidak diizinkan`)
+  }
+
+  const hostname = parsed.hostname.toLowerCase()
+
+  // Kebijakan nama host yang sama dengan isSafeUrl (localhost/loopback/.local/.internal).
+  if (isBlockedHostname(hostname)) {
+    throw makeError('host lokal/privat')
+  }
+
+  // IP literal (termasuk IPv4-mapped/compatible IPv6) — validasi langsung tanpa DNS.
+  const bareHost = hostname.replace(/^\[|\]$/g, '')
+  if (isIP(bareHost) && !isSafeIp(bareHost)) {
+    throw makeError(`IP privat/terblokir ${bareHost}`)
+  }
+
+  // Hostname non-literal: resolusi + validasi IP terjadi di safeLookup (agent)
+  // saat koneksi hop ini benar-benar dibuka.
+}
+
+/**
+ * Agent HTTP/HTTPS dengan lookup aman. Pakai sebagai httpAgent/httpsAgent axios
+ * agar setiap koneksi (termasuk setiap hop redirect) divalidasi pada IP tujuan
+ * akhirnya. Agent memakai default keepAlive=false seperti agent global axios.
+ */
+export const safeHttpAgent = new http.Agent({ lookup: safeLookup })
+export const safeHttpsAgent = new https.Agent({ lookup: safeLookup })
+
+/**
+ * Fragmen konfigurasi axios siap pakai. Sebar ke setiap pemanggilan axios:
+ *
+ *   axios.get(url, { ...safeAxiosOptions, timeout, headers, ... })
+ *   axios({ ...safeAxiosOptions, method, url, data, ... })
+ *   axios.post(url, body, { ...safeAxiosOptions, headers, timeout })
+ *
+ * Terdiri dari agent aman (validasi IP saat koneksi) dan validator redirect.
+ */
+export const safeAxiosOptions = {
+  httpAgent: safeHttpAgent,
+  httpsAgent: safeHttpsAgent,
+  beforeRedirect: validateRedirect
 }

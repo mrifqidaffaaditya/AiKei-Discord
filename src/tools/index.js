@@ -63,5 +63,18 @@ export async function executeBuiltinTool(toolName, args, context) {
     throw new Error(`Tool built-in "${toolName}" tidak ditemukan.`)
   }
 
+  // Tool berisiko tinggi hanya untuk Admin Server / Bot Owner.
+  const TRUSTED_ONLY = new Set([
+    'run_code',
+    'create_custom_tool',
+    'file_operation',
+    'download_file',
+    'http_request',
+    'navigate_web'
+  ])
+  if (TRUSTED_ONLY.has(toolName) && context?.isTrusted !== true) {
+    throw new Error('Ditolak: tool ini butuh izin Admin Server / Bot Owner.')
+  }
+
   return await toolModule.run(args, context)
 }

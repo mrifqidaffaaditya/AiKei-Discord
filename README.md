@@ -756,6 +756,47 @@ Menjalankan `node --test test/*.test.js`. Saat ini terdapat **14 tes** yang semu
 
 ---
 
+## 🔐 Kebijakan Izin & Hardening Produksi
+
+Bagian ini merangkum model keamanan yang diterapkan setelah audit menyeluruh. Bot menggabungkan asisten suara (Gemini Live) dan agen teks yang dapat menjalankan tool; batasi siapa yang dapat memicunya, terutama di server publik.
+
+### Tingkat kepercayaan (trust)
+- **Bot Owner**: user ID pada `ADMIN_IDS`. **Admin Server**: izin Discord **Manage Server** (`ManageGuild`). `isTrusted = Bot Owner ATAU Admin Server`.
+- Di **DM**, status Admin Server tidak ada, sehingga hanya **Bot Owner** yang dianggap trusted. Anggota DM acak tetap dapat mengobrol dan memakai tool baca-ringan, tetapi tidak tool berbahaya.
+
+### Tool yang dibatasi ke Admin/Owner
+Tool berikut **ditolak** untuk pemanggil non-trusted (digerbang di dispatcher dan berlapis di tiap modul):
+`run_code`, `create_custom_tool`, `file_operation`, `download_file`, `http_request`, `navigate_web`, semua tool `mcp__*`, serta eksekusi skill bertipe `code` / `workflow` / `mcp_wrapper`.
+
+Tool baca-ringan `web_search` dan `fetch_url` tetap tersedia untuk semua di channel yang diizinkan / DM. Rate-limit bersifat per-user/per-tool dengan kuota **per jam** (default 120/jam untuk tool tanpa konfigurasi; owner `ADMIN_IDS` bypass; error DB bersifat fail-closed — tool tidak dijalankan saat pemeriksaan gagal).
+
+### Skill kustom
+- Skill `code`/`workflow`/`mcp_wrapper` hanya dapat dijalankan Admin Server/Owner (gerbang di slash, prefix `ak`/`!ai`, jalur otomatis AI, dan fail-closed di eksekutor).
+- Skill `code` yang dibuat dari URL atau AI default **nonaktif** sampai admin menjalankan `/skill-enable`; saran skill dari observasi tetap menunggu tombol persetujuan admin (tanpa auto-accept). Skill `prompt`/`persona` tetap dapat dipakai user.
+
+### MCP (Model Context Protocol)
+- Proses server MCP stdio **tidak lagi mewarisi seluruh environment** bot; hanya variabel dasar non-rahasia plus `env`/`forwardEnv` yang dideklarasikan pemilik. Rahasia inti (`DISCORD_TOKEN`, `DB_PASSWORD`, `OPENAI_API_KEY`, `ADMIN_IDS`) tidak dapat diteruskan lewat `forwardEnv` umum.
+- Server MCP `filesystem` pada `mcp_servers.json` **nonaktif default**; aktifkan hanya jika diperlukan. Konfigurasi MCP divalidasi sebelum disimpan, dan tiap server terisolasi (satu gagal tidak menjatuhkan yang lain).
+
+### Jaringan, file, dan host
+- SSRF: IP privat/loopback/metadata (termasuk IPv4-mapped/compatible IPv6, CGNAT `100.64.0.0/10`, multicast) diblokir; tool HTTP memakai `safeLookup` (validasi IP saat koneksi dibuka — menutup DNS rebinding/TOCTOU) dan `validateRedirect` (redirect ke host internal atau skema non-http dibatalkan).
+- `download_file`: nama file dari header/URL di-sanitasi dan jalur akhir dikurung di direktori unduhan (cegah path traversal / tulis file sembarang). `file_operation` dikurung di direktori workspace.
+- `start.sh`: pemuat `.env` memakai parser literal (tanpa `eval`) dan sinkronisasi env panel menulis via file sementara + `printf` (tanpa ekspansi `$()`/backtick atau injeksi `sed`).
+- Memori/riwayat: query ter-parameterisasi; memori & history per-server (guild) bersifat **bersama** antar-anggota — DM (`dm_<userId>`) adalah ruang terisolasi per user. Jangan perlakukan memori guild sebagai privat antar-anggota.
+
+### Keandalan suara
+- Kegagalan API beruntun (429/503/overloaded/invalid key) tidak lagi membuat state reconnect macet permanen; perhitungan cooldown key diperbaiki; notifikasi "semua key habis" di-throttle agar tidak spam chime/transkrip.
+
+### ⚠️ Sisa risiko & rekomendasi deploy publik
+Kontrol di atas menutup jalur eksploitasi jarak jauh yang paling berbahaya, namun eksekusi kode (`run_code`: Python proses OS + vm2 JS) dan otomasi browser (`navigate_web`/Playwright) tetap **bukan batas isolasi keras**. Untuk deploy ke komunitas publik:
+1. Jalankan bot di kontainer/VM terisolasi, user non-root, filesystem read-only jika memungkinkan, tanpa secret yang tidak perlu, dan **batasi egress jaringan** (firewall/egress proxy) — terutama untuk eksekusi kode & browser.
+2. Batasi channel setup/agent dan jangan buka DM untuk user tak dikenal jika tidak diperlukan.
+3. Rate-limit bersifat kuota per jam non-atomik (overshoot kecil pada burst paralel); gerbang trust adalah kontrol utama.
+4. MySQL remote: aktifkan TLS dengan `DB_SSL=true` (`DB_SSL_REJECT_UNAUTHORIZED=false` hanya untuk sertifikat self-signed tepercaya).
+5. Item lanjutan yang belum dikerjakan (risiko UX/efisiensi, bukan keamanan): barge-in audio/stream-resurrection, serialisasi epoch koneksi voice, atomisitas counter rate-limit, dan interception navigasi browser Playwright.
+
+---
+
 <div align="center">
 
 **AiKei Discord** — Voice Gemini Live + Agen Teks Otonom dalam satu bot.

@@ -40,10 +40,21 @@ export async function initMcp() {
     return
   }
 
-  const servers = configData.servers || []
+  const servers = Array.isArray(configData.servers) ? configData.servers : []
   for (const server of servers) {
+    // Lewati entri yang jelas salah bentuk agar tidak menjatuhkan server lain.
+    if (!server || typeof server !== 'object' || !server.name) {
+      console.warn('[MCP] Melewati entri server yang tidak valid di mcp_servers.json.')
+      continue
+    }
     if (server.enabled) {
-      await connectMcpServer(server)
+      try {
+        await connectMcpServer(server)
+      } catch (error) {
+        // connectMcpServer sudah menangani error koneksi; guard ini memastikan
+        // satu server gagal tidak menghentikan inisialisasi server lainnya.
+        console.error(`[MCP][${server.name}][ERROR] Gagal inisialisasi: ${error?.message || error}`)
+      }
     }
   }
 
@@ -107,13 +118,20 @@ function startMcpReconnectMonitor() {
     try {
       const content = fs.readFileSync(configPath, 'utf-8')
       const configData = JSON.parse(content)
-      const servers = configData.servers || []
+      const servers = Array.isArray(configData.servers) ? configData.servers : []
 
       for (const server of servers) {
+        // Lewati entri tidak valid agar satu server rusak tidak menghentikan yang lain.
+        if (!server || typeof server !== 'object' || !server.name) continue
+
         // Hubungkan jika server di-enable tapi client belum terhubung/aktif
         if (server.enabled && !mcpClients.has(server.name)) {
           console.log(`[MCP Monitor] Mencoba menyambungkan kembali ke server "${server.name}"...`)
-          await connectMcpServer(server)
+          try {
+            await connectMcpServer(server)
+          } catch (error) {
+            console.error(`[MCP Monitor][${server.name}] Gagal reconnect: ${error?.message || error}`)
+          }
         }
       }
     } catch (error) {

@@ -31,7 +31,9 @@ export async function refreshToolsCache(name) {
 
   try {
     const response = await client.listTools()
-    const tools = response.tools || []
+    // Selalu normalisasi ke array; respons salah bentuk dari satu server tidak
+    // boleh merusak iterasi tool server lain di getAllMcpTools().
+    const tools = Array.isArray(response?.tools) ? response.tools : []
     mcpToolsCache.set(name, tools)
     return tools
   } catch (error) {

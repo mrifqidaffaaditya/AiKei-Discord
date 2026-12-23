@@ -9,8 +9,8 @@
         "@modelcontextprotocol/server-filesystem",
         "./workspace"
       ],
-      "enabled": true,
-      "description": "Akses filesystem workspace"
+      "enabled": false,
+      "description": "Akses filesystem workspace (dinonaktifkan default oleh keamanan; owner dapat mengaktifkan via mcp-enable)"
     },
     {
       "name": "openbrowser",

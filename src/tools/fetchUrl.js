@@ -1,6 +1,6 @@
 import axios from 'axios'
 import * as cheerio from 'cheerio'
-import { isSafeUrl } from './ssrf.js'
+import { isSafeUrl, safeAxiosOptions } from './ssrf.js'
 
 export const definition = {
   name: 'fetch_url',
@@ -54,6 +54,7 @@ export async function run(args) {
 
   try {
     const response = await axios.get(url, {
+      ...safeAxiosOptions,
       timeout: 20000,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',

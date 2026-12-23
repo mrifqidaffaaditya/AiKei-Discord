@@ -160,7 +160,15 @@ export class GeminiLiveManager extends EventEmitter {
       return true;
     } catch (err) {
       this.connecting = false;
+      // Clear stale failover flag: onopen resets it on success, but a rejected
+      // connect never reaches onopen, so it would stay true and block re-failover.
+      this.reconnecting = false;
       this.handleConnectionFailure(err, 'connect');
+      // Safety net: ensure an active session is never left without a reconnect timer.
+      if (this.active && !this.reconnectTimer) {
+        const d = Math.min(15000, 1000 * 2 * (this.backoffAttempt || 1));
+        this.scheduleReconnect(d);
+      }
       return false;
     }
   }

@@ -101,7 +101,10 @@ function printDiskUsageDiagnostics(dir) {
   err('Terdeteksi ENOSPC (Disk Penuh/Quota Terlampaui).')
   err('Berikut adalah penggunaan disk di direktori aktif:')
   try {
-    const result = spawnSync('du', ['-sh', path.join(dir, '*'), path.join(dir, '.*')], { encoding: 'utf8', shell: true, timeout: 15000 })
+    const targets = fs.readdirSync(dir).map((entry) => path.join(dir, entry))
+    const result = targets.length > 0
+      ? spawnSync('du', ['-sh', ...targets], { encoding: 'utf8', shell: false, timeout: 15000 })
+      : { status: 0, stdout: '', stderr: '' }
     if (result.status === 0 || result.stdout) {
       const lines = result.stdout.split('\n')
       for (const line of lines) {

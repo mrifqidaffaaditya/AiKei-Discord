@@ -35,6 +35,11 @@ export const definition = {
 }
 
 export async function run(args, context) {
+  // Defense-in-depth: membuat tool kustom — terutama tipe "code" yang persisten — butuh
+  // hak Admin Server / Bot Owner. Dispatcher sudah membatasi; ini penolakan tambahan di modul.
+  // Diletakkan sebelum destructuring context agar context yang undefined pun ditolak aman.
+  if (context?.isTrusted !== true) throw new Error('Ditolak: membuat tool kustom butuh izin Admin Server / Bot Owner.')
+
   const { name, description, type, content, trigger_patterns } = args
   const { guildId, userId } = context
 

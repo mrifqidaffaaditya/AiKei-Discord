@@ -21,7 +21,16 @@ export const definition = {
   }
 }
 
-export async function run(args) {
+export async function run(args, context) {
+  // Defense-in-depth: dispatcher sudah membatasi tool ini untuk pemanggil tak tepercaya,
+  // tapi tolak juga di dalam modul setiap pemanggil yang tidak secara eksplisit tepercaya.
+  // Hanya owner bot (CONFIG.adminIds) atau admin dengan izin ManageGuild yang boleh.
+  if (context?.isTrusted !== true) throw new Error('Ditolak: eksekusi kode butuh izin Admin Server / Bot Owner.')
+
+  // CATATAN KEAMANAN: vm2 dan 'python3 -I' hanyalah isolasi ringan, BUKAN batas keamanan
+  // yang kuat. Kode tetap bisa mengakses jaringan dan berkas sebagai user bot. Untuk
+  // produksi, jalankan eksekusi di microVM/kontainer terisolasi tanpa secret dan dengan
+  // egress jaringan yang dibatasi.
   const lang = args.language.toLowerCase()
   const code = args.code
 

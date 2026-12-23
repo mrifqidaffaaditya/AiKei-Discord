@@ -80,8 +80,12 @@ export async function installSkill(guildId, authorId, skillData, isBotOwner) {
     throw new Error(`Nama skill "${skillData.name}" sudah digunakan di server ini.`)
   }
 
-  // Keamanan: Skill bertipe 'code' di-disable default sampai diaktifkan admin
-  const enabledVal = skillData.type === 'code' ? 0 : 1
+  // Keamanan: skill dari URL adalah konten tidak tepercaya. Jangan pernah auto-enable
+  // dari payload remote (mis. field "enabled": true pada JSON). Semua tipe — termasuk
+  // code — dipasang NONAKTIF sampai admin mereview definisinya dan mengaktifkan lewat
+  // /skill-enable. Nilai ini diletakkan setelah ...skillData di bawah agar menimpa
+  // field enabled apa pun yang ikut dari JSON remote.
+  const enabledVal = 0
 
   const id = await createSkill(guildId, authorId, {
     ...skillData,
@@ -92,6 +96,6 @@ export async function installSkill(guildId, authorId, skillData, isBotOwner) {
     id,
     name: skillData.name,
     type: skillData.type,
-    enabled: enabledVal === 1
+    enabled: false
   }
 }

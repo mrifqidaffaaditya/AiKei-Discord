@@ -90,16 +90,30 @@ export async function getSkillByName(guildId, name) {
  */
 export async function createSkill(guildId, authorId, skillData) {
   const id = 'sk_' + nanoid(16)
-  const { name, description, version, type, scope, trigger_patterns, definition, source_url } = skillData
+  const { name, description, version, type, scope, trigger_patterns, definition, source_url, enabled } = skillData
 
   const dbScope = scope || 'guild'
   const tpJson = JSON.stringify(trigger_patterns || [])
   const defJson = JSON.stringify(definition || {})
 
+  // Tentukan status aktif dengan aman.
+  // Nilai boolean/0/1 eksplisit dihormati untuk alur admin/force (mis. installer URL
+  // atau pembuatan via tool AI yang sudah dibatasi isTrusted di modul pemanggil).
+  // Tanpa nilai eksplisit, terapkan default per tipe: skill 'code' nonaktif sampai
+  // diaktifkan admin lewat /skill-enable; tipe lain (prompt/persona/workflow) aktif.
+  let enabledVal
+  if (enabled === true || enabled === 1) {
+    enabledVal = 1
+  } else if (enabled === false || enabled === 0) {
+    enabledVal = 0
+  } else {
+    enabledVal = type === 'code' ? 0 : 1
+  }
+
   await db.query(
     `INSERT INTO skills (id, guild_id, name, description, version, author_id, type, scope, trigger_patterns, definition, source_url, enabled)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-    [id, guildId, name, description, version || '1.0', authorId, type, dbScope, tpJson, defJson, source_url || null]
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [id, guildId, name, description, version || '1.0', authorId, type, dbScope, tpJson, defJson, source_url || null, enabledVal]
   )
 
   return id
