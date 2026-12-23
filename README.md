@@ -232,6 +232,40 @@ Semua skrip didefinisikan di `package.json`:
 
 > ℹ️ Saat berjalan normal, bot juga **otomatis mendaftarkan** slash command saat `ready` (per-guild agar langsung muncul, plus global sebagai fallback) dan pada `guildCreate`. `npm run deploy-commands` ada untuk registrasi manual/global di luar proses runtime.
 
+### 🐳 Deployment dengan Docker (Disarankan untuk Produksi)
+
+Tersedia image yang diperketat (`Dockerfile` multi-stage, non-root, `tini`) dan `docker-compose.yml`. Penjelasan lengkap, perintah `docker run` hardened, dan setiap flag keamanan ada di **[`DOCKER.md`](DOCKER.md)**.
+
+**Env tetap diambil dari berkas `.env` di host — tidak ada rahasia yang di-bake ke image.** `.env` ada di `.dockerignore` dan tidak pernah di-`COPY`; saat run ia disuntikkan lewat `env_file` / `--env-file` dan juga di-mount **read-only** ke `/home/container/.env` (path yang dibaca loader dotenv; selaras dengan `TMP_DIR`/`WORKSPACE_DIR`/`SANDBOX_DIR` di `.env.example`).
+
+Jalankan cepat dengan Compose:
+
+```bash
+cp .env.example .env   # isi DISCORD_TOKEN, GEMINI_API_KEYS, OPENAI_*, DB_*, ADMIN_IDS, ...
+chmod 600 .env
+docker compose up -d --build
+docker compose logs -f
+```
+
+Build manual (opsional `WITH_PYTHON=true` untuk tool `run_code` Python; default tanpa interpreter Python):
+
+```bash
+docker build -t aikei-discord:hardened .
+docker build --build-arg WITH_PYTHON=true -t aikei-discord:hardened .
+```
+
+**Rekomendasi keamanan yang sudah diterapkan image/Compose:**
+
+- User non-root (`node`, uid 1000), init `tini`, tanpa port inbound (koneksi keluar saja ke Discord/gateway suara, API, MySQL, MCP).
+- Root filesystem `read-only`; direktori tulis (`tmp`, `workspace`, `sandbox`, `.cache`) memakai tmpfs `noexec,nosuid`.
+- `cap_drop: ALL`, `no-new-privileges`, batas `pids_limit` / `mem_limit` / `cpus`, rotasi log `json-file`, `stop_grace_period`.
+- Tool berbahaya (`run_code`, `create_custom_tool`, `file_operation`, `download_file`, `http_request`, `navigate_web`, `mcp__*`, skill `code/workflow/mcp_wrapper`) dibatasi ke **Bot Owner / Admin Server** — lihat bagian "Kebijakan Izin & Hardening Produksi" dan `DOCKER.md`.
+- Server MCP `filesystem` nonaktif default; env subprocess MCP di-allowlist sehingga rahasia inti tidak diwariskan ke proses pihak ketiga.
+
+**Rekomendasi lanjutan untuk deploy publik:** batasi egress jaringan (firewall/egress proxy), jalankan eksekusi kode dan browser di sandbox/VM terpisah (gVisor/Firecracker/microVM) jika user tidak tepercaya, aktifkan TLS DB untuk host remote (`DB_SSL=true`), batasi channel setup/DM, serta pantau log dan backup DB. Flag `docker run`/Compose membatasi hak istimewa, sistem berkas, proses, dan resource — tetapi **bukan** allowlist domain/egress maupun sandbox multi-tenant yang sempurna.
+
+> Catatan: image belum di-build/dijalankan di lingkungan pembuat berkas (tanpa daemon Docker). Verifikasi runtime native sekali di host dengan perintah smoke di `DOCKER.md`. Chromium/Playwright tidak disertakan (`PLAYWRIGHT_ENABLED=false`); tool `navigate_web` tersedia hanya jika browser dipasang/diaktifkan.
+
 ---
 
 ## 6. Konfigurasi Environment Variables
